@@ -60,13 +60,24 @@ flowchart LR
 ## Quickstart
 
 ```bash
+Prerequisites: Go 1.27+, Docker, and [goose](https://github.com/pressly/goose) (`go install github.com/pressly/goose/v3/cmd/goose@latest`).
+
+```bash
 git clone https://github.com/hash1khn/genqueue && cd genqueue
-cp .env.example .env   # fill in Postgres, Redis and S3 URLs
-make migrate           # apply migrations + seed two demo tenants (pro, free)
-make run               # api, relay, and workers
+
+docker compose -f deploy/docker-compose.yml up -d --wait   # Postgres 16 + Redis 7 (or: make up)
+cp .env.example .env                                       # defaults point at the local stack
+
+# apply migrations + seed two demo tenants (pro, free)  (or: make migrate)
+goose -dir migrations postgres "postgres://genqueue:genqueue@localhost:5432/genqueue?sslmode=disable" up
+
+# in three terminals
+go run ./cmd/api
+go run ./cmd/relay
+go run ./cmd/worker
 ```
 
-genqueue runs against hosted services (Supabase Postgres, Upstash Redis, Cloudflare R2) or a local docker-compose stack (`make up`). Configuration is env-only, so switching between them means changing `.env`. See [Infrastructure](docs/ARCHITECTURE.md#infrastructure) for each provider's constraints.
+Development and benchmarks run on the local stack. Configuration is env-only, so a hosted setup (Supabase, Upstash, Cloudflare R2) is a matter of changing `.env`; it is used only for a live demo. See [Hosted deployment](docs/ARCHITECTURE.md#hosted-deployment-m5). Run `make` to list the dev targets.
 
 Submit a generation:
 

@@ -19,14 +19,18 @@ Three binaries rather than one so they can be scaled independently: workers scal
 
 Every binary is configured only through environment URLs (`DATABASE_URL`, `REDIS_URL`, `S3_*`, `OTEL_*`; see `.env.example`), so the same build runs against either environment:
 
-| | Hosted (default for development) | Local (optional, for reproducing benchmarks) |
+| | Local: `deploy/docker-compose.yml` (development and benchmarks) | Hosted (M5 live demo) |
 |---|---|---|
-| Postgres | Supabase, via the **session** pooler | PostgreSQL 16 in docker-compose |
-| Redis | Upstash (TLS, `rediss://`) | Redis 7, AOF on |
-| Object storage | Cloudflare R2 (S3 API) | MinIO |
-| Metrics, traces | Grafana Cloud (OTLP), from M4 | Prometheus, Grafana, Jaeger |
+| Postgres | PostgreSQL 16 | Supabase, via the **session** pooler |
+| Redis | Redis 7, AOF on | Upstash (TLS, `rediss://`) |
+| Object storage | MinIO (added in M2) | Cloudflare R2 (S3 API) |
+| Metrics, traces | Prometheus, Grafana, Jaeger (added in M4) | Grafana Cloud (OTLP) |
 
-### Hosted constraints
+Tables live in a dedicated `genqueue` schema in every environment, not `public`. Supabase is the reason (see below), and using the same schema everywhere means migrations and queries don't change between environments.
+
+### Hosted deployment (M5)
+
+Development and benchmarks run locally on Docker; hosted is only for a live demo.
 
 **Supabase**
 - Connect through the **session pooler** (port 5432, IPv4). The transaction pooler (port 6543) breaks two things this design relies on: pgx's prepared-statement cache, and the session-level `pg_try_advisory_lock` that the reconciler uses. The direct connection is IPv6-only unless you buy the IPv4 add-on.
@@ -38,12 +42,12 @@ Every binary is configured only through environment URLs (`DATABASE_URL`, `REDIS
 - With the spec's defaults (2s blocking reads, `XAUTOCLAIM` on two lanes every 15s), one idle worker process sends about 38 commands a minute. At that rate the free tier lasts about 9 days of continuous running for one worker, or about 2 days for four.
 - Each job costs roughly 12–15 commands (rate limit, admission, `XADD`, events, heartbeats, ack), so a 10k-job load test uses about 30% of the monthly budget.
 - On the free tier, run 1 worker with `WORKER_BLOCK_MS=10000` and `AUTOCLAIM_INTERVAL=60s`. Run load tests on the local stack, or on pay-as-you-go ($0.20 per 100K commands at the time of writing).
-- Upstash is not stock Redis. Prove on day one of M2 that `XREADGROUP … BLOCK`, `XAUTOCLAIM`, `XCLAIM … JUSTID`, `EVAL` and Pub/Sub behave as expected against it.
+- Upstash is not stock Redis. Before the demo, prove that `XREADGROUP … BLOCK`, `XAUTOCLAIM`, `XCLAIM … JUSTID`, `EVAL` and Pub/Sub behave as expected against it.
 - Redis-restart detection through `INFO server` `run_id` (§4.2) may not apply, because Upstash storage is durable. The time-based reconciler stays as the backstop.
 
 **Latency**
-- Put Supabase, Upstash, R2 and (later) the binaries in the same region. A claim is several round trips, and over a home connection the benchmarks would measure the internet rather than the design.
-- Benchmark numbers come either from a VM in that region or from the local stack, and the benchmarks table says which.
+- Put Supabase, Upstash, R2 and the demo binaries in the same region. A claim is several round trips, so cross-region latency makes the demo feel slow.
+- Benchmark numbers always come from the local stack. Over a network link they would measure the internet rather than the design.
 
 ---
 
@@ -526,11 +530,11 @@ After each run, `make verify` checks the invariants with SQL and Redis:
 ## 9. Milestones
 
 ### M1: API + Postgres
-- **Build:** chi router, env config (`.env.example`), slog, migrations + seed into the `genqueue` schema on Supabase, Upstash connection check in `/readyz`, auth middleware, `POST`/`GET`, idempotency with the race handled.
+- **Build:** local docker-compose stack (Postgres, Redis) and Makefile, chi router, env config (`.env.example`), slog, migrations + seed into the `genqueue` schema, Postgres and Redis checks in `/readyz`, auth middleware, `POST`/`GET`, idempotency with the race handled.
 - **Done when:** the same key returns the same job, a different body gives 409, and the concurrent-duplicate test produces exactly 1 row.
 
 ### M2: Outbox → Streams → Worker
-- **Build:** relay with `SKIP LOCKED`, stream publish/consume, the claim transaction and decision table, attempt rows at claim time, lease heartbeat (with `XCLAIM` idle reset), fenced outcome writes, mock provider producing a real PNG, MinIO upload, presigned URLs, `XAUTOCLAIM`, reconciler.
+- **Build:** relay with `SKIP LOCKED`, stream publish/consume, the claim transaction and decision table, attempt rows at claim time, lease heartbeat (with `XCLAIM` idle reset), fenced outcome writes, mock provider producing a real PNG, MinIO added to the compose stack, MinIO upload, presigned URLs, `XAUTOCLAIM`, reconciler.
 - **Done when:** a job goes from `queued` to `succeeded` with a viewable image; `docker kill`ing a worker mid-job leads another worker to finish it after the lease expires, with the lost attempt's GPU time recorded; a job running longer than 60s is never run twice.
 
 ### M3: Reliability + fairness
@@ -538,11 +542,11 @@ After each run, `make verify` checks the invariants with SQL and Redis:
 - **Done when:** a flaky provider still produces results, permanent failures and poison jobs land in the DLQ, cancelling a running video job stops it within 1s, and a burst gets 429s instead of growing latency.
 
 ### M4: Observability + proof
-- **Build:** metrics, Grafana dashboard JSON, OTel tracing end to end, SSE, all k6 scripts, `make verify`, docker-compose stack for local reproduction, the benchmarks table filled in (with the environment stated), ADRs 0001–0006, an architecture screenshot.
+- **Build:** metrics, Grafana dashboard JSON, OTel tracing end to end, SSE, all k6 scripts, `make verify`, Prometheus, Grafana and Jaeger added to the compose stack, the benchmarks table filled in (with hardware stated), ADRs 0001–0006, an architecture screenshot.
 - **Done when:** someone can clone the repo, run `make up && make migrate && make run && make bench`, and reproduce your numbers.
 
 ### M5: Agent layer + polish
-- **Build:** TypeScript MCP server with the tools `create_generation`, `get_generation`, `cancel_generation` and `list_generations`; one real provider adapter (Replicate or fal) behind a flag; HMAC-signed webhooks with retries; a 2-minute demo video.
+- **Build:** TypeScript MCP server with the tools `create_generation`, `get_generation`, `cancel_generation` and `list_generations`; one real provider adapter (Replicate or fal) behind a flag; HMAC-signed webhooks with retries; a hosted live demo on Supabase, Upstash, R2 and Grafana Cloud (see [Hosted deployment](#hosted-deployment-m5)); a 2-minute demo video.
 - **Stretch:** Kubernetes manifests + KEDA autoscaling workers on stream lag.
 - **Done when:** Claude Desktop (or any MCP client) can generate an image through genqueue and watch it complete.
 

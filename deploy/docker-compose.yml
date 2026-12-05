@@ -1,0 +1,40 @@
+# Local development stack. MinIO is added in M2; Prometheus, Grafana and Jaeger in M4.
+#   make up      start and wait until healthy
+#   make down    stop (data is kept in the named volumes)
+name: genqueue
+
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: genqueue
+      POSTGRES_PASSWORD: genqueue
+      POSTGRES_DB: genqueue
+    ports:
+      - "127.0.0.1:5432:5432"   # localhost only
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U genqueue -d genqueue"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  redis:
+    image: redis:7
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "127.0.0.1:6379:6379"   # localhost only
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+  redisdata:
