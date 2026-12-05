@@ -1,7 +1,7 @@
 package store
 
-// Integration tests: these run real SQL against the local Postgres from
-// `make up` (with migrations applied). They're skipped when DATABASE_URL isn't
+// Integration tests: these run real SQL against the genqueue_test database that
+// `make test` creates and migrates. They're skipped when TEST_DATABASE_URL isn't
 // set, so `go test ./...` still works on a machine without the stack.
 
 import (
@@ -10,20 +10,25 @@ import (
 	"encoding/hex"
 	"errors"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 
 	"github.com/google/uuid"
 )
 
-// newTestStore connects to DATABASE_URL and creates a throwaway tenant, which
+// newTestStore connects to TEST_DATABASE_URL and creates a throwaway tenant, which
 // is deleted (with its jobs) when the test ends. A fresh tenant per test means
 // tests never see each other's rows.
 func newTestStore(t *testing.T) (*Store, Tenant) {
 	t.Helper()
-	url := os.Getenv("DATABASE_URL")
+	url := os.Getenv("TEST_DATABASE_URL")
 	if url == "" {
-		t.Skip("DATABASE_URL not set; skipping integration test (run `make up && make migrate`, then `make test`)")
+		t.Skip("TEST_DATABASE_URL not set; run integration tests with `make test`")
+	}
+	// Tests delete rows. Refuse anything that isn't clearly a test database.
+	if !strings.Contains(url, "_test") {
+		t.Fatalf("TEST_DATABASE_URL must name a *_test database")
 	}
 
 	ctx := context.Background()

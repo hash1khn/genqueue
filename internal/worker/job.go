@@ -1,0 +1,247 @@
+package worker
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"math/rand/v2"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/hash1khn/genqueue/internal/models"
+	"github.com/hash1khn/genqueue/internal/provider"
+	"github.com/hash1khn/genqueue/internal/queue"
+	"github.com/hash1khn/genqueue/internal/store"
+)
+
+// Causes attached to a job's context when the heartbeat stops it, so the
+// outcome code can tell "lease lost" from "cancel requested" from a timeout.
+var (
+	errLeaseLost       = errors.New("lease lost")
+	errCancelRequested = errors.New("cancel requested")
+)
+
+// handle processes one message: claim, then act on the decision.
+func (p *Pool) handle(ctx context.Context, m queue.Message) {
+	log := p.log.With("generation_id", m.GenerationID, "stream", m.Stream, "msg_id", m.ID)
+
+	if uuid.Validate(m.GenerationID) != nil { // garbage on the stream: drop it rather than retry forever
+		log.Warn("dropping malformed message")
+		p.ack(ctx, log, m)
+		return
+	}
+
+	action, job, err := p.db.Claim(ctx, m.GenerationID, p.cfg.ID, p.cfg.LeaseTTL)
+	if err != nil {
+		// Not acked: the message stays pending and XAUTOCLAIM retries it later.
+		log.Error("claim failed", "err", err)
+		return
+	}
+
+	switch action {
+	case store.ClaimRun:
+		p.run(ctx, log, m, job)
+	case store.ClaimBusy:
+		// Another worker holds a live lease. Leave the message pending: XACK is
+		// per group, so the lease holder acks it when it finishes.
+		log.Debug("job is running elsewhere; leaving message pending")
+	case store.ClaimStale:
+		log.Debug("stale or duplicate message")
+		p.ack(ctx, log, m)
+	case store.ClaimFailed:
+		log.Warn("dead worker's job has no attempts left: failed")
+		p.deadLetter(ctx, log, m.GenerationID, "lease_lost", "attempts exhausted (lease lost)")
+		p.ack(ctx, log, m)
+	case store.ClaimCancelled:
+		log.Info("dead worker's job was cancel-requested: cancelled")
+		p.ack(ctx, log, m)
+	}
+}
+
+// run executes a claimed job and records its outcome.
+func (p *Pool) run(ctx context.Context, log *slog.Logger, m queue.Message, job store.ClaimedJob) {
+	log = log.With("attempt", job.Attempt, "model", job.Model)
+	log.Info("job started")
+
+	timeout := time.Minute
+	if model, ok := models.Lookup(job.Model); ok {
+		timeout = model.Timeout
+	}
+
+	// Two layers of context: jobCtx is cancelled by the heartbeat (with a cause),
+	// runCtx adds the model's timeout on top.
+	jobCtx, cancelJob := context.WithCancelCause(ctx)
+	defer cancelJob(nil)
+	hbDone := make(chan struct{})
+	go func() {
+		defer close(hbDone)
+		p.heartbeat(jobCtx, log, m, job.ID, cancelJob)
+	}()
+	runCtx, cancelRun := context.WithTimeout(jobCtx, timeout)
+
+	var params map[string]any
+	_ = json.Unmarshal(job.Params, &params) // validated by the API; a bad value just means defaults
+
+	start := time.Now()
+	res, err := p.prov.Generate(runCtx, provider.Request{
+		GenerationID: job.ID, Model: job.Model, Prompt: job.Prompt, Params: params,
+	}, func(pct int) { log.Debug("progress", "pct", pct) })
+	gpu := time.Since(start)
+
+	var outputKey string
+	if err == nil {
+		gpu = res.GPUTime
+		// Deterministic key: if this job ever runs twice, the second upload
+		// overwrites the first instead of leaving a duplicate.
+		outputKey = "outputs/" + job.ID + extension(res.ContentType)
+		if upErr := p.out.Put(runCtx, outputKey, res.ContentType, res.Data); upErr != nil {
+			err = fmt.Errorf("upload output: %w: %w", upErr, provider.ErrTransient)
+		}
+	}
+
+	// Read what happened before tearing the contexts down.
+	cause := context.Cause(jobCtx)
+	timedOut := errors.Is(runCtx.Err(), context.DeadlineExceeded) && jobCtx.Err() == nil
+	cancelRun()
+	cancelJob(nil)
+	<-hbDone // the heartbeat must stop before we write the outcome
+
+	if ctx.Err() != nil {
+		// The shutdown grace period ran out. Write nothing: the lease expires and
+		// another worker reclaims the job, recording this attempt as lease_lost.
+		log.Warn("job interrupted by shutdown; another worker will rerun it")
+		return
+	}
+
+	o := store.Outcome{GenerationID: job.ID, WorkerID: p.cfg.ID, Attempt: job.Attempt, GPUMs: gpu.Milliseconds()}
+
+	if errors.Is(cause, errLeaseLost) {
+		// Another worker owns the job now. Don't ack, don't touch the job; just
+		// record our measured GPU time on our attempt.
+		if err := p.db.RecordLeaseLost(ctx, o); err != nil {
+			log.Error("record lease lost", "err", err)
+		}
+		log.Warn("lease lost mid-job; result discarded")
+		return
+	}
+
+	switch {
+	case err == nil:
+		o.Status, o.Outcome, o.OutputKey = store.StatusSucceeded, store.OutcomeSucceeded, outputKey
+	case errors.Is(cause, errCancelRequested):
+		o.Status, o.Outcome, o.Error = store.StatusCancelled, store.OutcomeCancelled, "cancelled by request"
+	case timedOut:
+		retryOrFail(&o, job, store.OutcomeTimeout, fmt.Sprintf("timed out after %s", timeout))
+	case errors.Is(err, provider.ErrPermanent):
+		o.Status, o.Outcome, o.Error = store.StatusFailed, store.OutcomePermanentError, err.Error()
+	default: // transient, or unclassified: assume a retry might help
+		retryOrFail(&o, job, store.OutcomeTransientError, err.Error())
+	}
+
+	if err := p.db.Finish(ctx, o); err != nil {
+		if errors.Is(err, store.ErrLeaseLost) {
+			log.Warn("lease lost before the result was saved; result discarded (fenced)")
+			return
+		}
+		// Not acked: our lease expires, and the job is reclaimed and rerun.
+		log.Error("record outcome failed", "err", err)
+		return
+	}
+
+	// Postgres first, then Redis. If we crash in between, the message is
+	// redelivered and the claim sees a finished job: stale, acked, done.
+	if o.Status == store.StatusFailed {
+		p.deadLetter(ctx, log, job.ID, o.Outcome, o.Error)
+	}
+	p.ack(ctx, log, m)
+
+	attrs := []any{"status", o.Status, "gpu_ms", o.GPUMs}
+	if o.Error != "" {
+		attrs = append(attrs, "err", o.Error)
+	}
+	if o.Status == store.StatusRetryScheduled {
+		attrs = append(attrs, "retry_in", o.RetryAfter.Round(time.Millisecond).String())
+	}
+	log.Info("job finished", attrs...)
+}
+
+// retryOrFail schedules a retry if the job has attempts left, else fails it.
+func retryOrFail(o *store.Outcome, job store.ClaimedJob, outcome, msg string) {
+	o.Outcome, o.Error = outcome, msg
+	if job.Attempt < job.MaxAttempts {
+		o.Status, o.RetryAfter = store.StatusRetryScheduled, backoff(job.Attempt)
+		return
+	}
+	o.Status, o.Error = store.StatusFailed, fmt.Sprintf("attempts exhausted: %s", msg)
+}
+
+// backoff is "full jitter": a random delay between 0 and min(60s, 1s × 2^attempt).
+// The randomness spreads retries out, so jobs that failed together (say, the
+// provider had an outage) don't all retry at the same moment.
+func backoff(attempt int) time.Duration {
+	ceiling := min(60*time.Second, time.Second<<min(attempt, 6)) // cap the shift so it can't overflow
+	return rand.N(ceiling)
+}
+
+// heartbeat extends the lease every LeaseTTL/3 until ctx ends. If the lease is
+// gone, or a cancel was requested, it cancels the job with that cause.
+func (p *Pool) heartbeat(ctx context.Context, log *slog.Logger, m queue.Message, id string, cancel context.CancelCauseFunc) {
+	t := time.NewTicker(p.cfg.LeaseTTL / 3)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+
+		cancelRequested, err := p.db.Heartbeat(ctx, id, p.cfg.ID, p.cfg.LeaseTTL)
+		switch {
+		case errors.Is(err, store.ErrLeaseLost):
+			cancel(errLeaseLost)
+			return
+		case err != nil:
+			if ctx.Err() != nil {
+				return
+			}
+			// One failed heartbeat isn't fatal: the lease has two more intervals left.
+			log.Warn("heartbeat failed", "err", err)
+			continue
+		case cancelRequested:
+			cancel(errCancelRequested)
+			return
+		}
+
+		// Reset the message's idle time, so XAUTOCLAIM on another worker doesn't
+		// mistake this long-running job for an abandoned one.
+		if err := p.q.Touch(ctx, p.cfg.ID, m); err != nil && ctx.Err() == nil {
+			log.Warn("reset message idle time failed", "err", err)
+		}
+	}
+}
+
+func (p *Pool) ack(ctx context.Context, log *slog.Logger, m queue.Message) {
+	if err := p.q.Ack(ctx, m); err != nil {
+		log.Error("ack failed", "err", err) // redelivered later; the claim table makes that harmless
+	}
+}
+
+func (p *Pool) deadLetter(ctx context.Context, log *slog.Logger, id, reason, lastError string) {
+	if err := p.q.DeadLetter(ctx, id, reason, lastError); err != nil {
+		log.Error("dead-letter failed", "err", err) // Postgres already says failed; this is the inspection copy
+	}
+}
+
+func extension(contentType string) string {
+	switch contentType {
+	case "image/png":
+		return ".png"
+	case "video/mp4":
+		return ".mp4"
+	default:
+		return ".bin"
+	}
+}

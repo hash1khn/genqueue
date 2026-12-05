@@ -16,16 +16,18 @@ import (
 // Deps are the things handlers need. Passing them in explicitly (instead of
 // using globals) is what makes handlers easy to test with fakes.
 type Deps struct {
-	Logger      *slog.Logger
-	Checks      map[string]Check // dependency name → readiness check, for /readyz
-	Auth        *auth.Authenticator
-	Generations GenerationStore
+	Logger       *slog.Logger
+	Checks       map[string]Check // dependency name → readiness check, for /readyz
+	Auth         *auth.Authenticator
+	Generations  GenerationStore
+	Outputs      OutputSigner  // optional; without it output_url stays null
+	OutputURLTTL time.Duration // how long a presigned output link works
 }
 
 // NewRouter builds the HTTP handler for the API.
 func NewRouter(d Deps) http.Handler {
 	h := &health{checks: d.Checks, timeout: 2 * time.Second, log: d.Logger}
-	g := &generations{store: d.Generations, log: d.Logger}
+	g := &generations{store: d.Generations, outputs: d.Outputs, urlTTL: d.OutputURLTTL, log: d.Logger}
 
 	r := chi.NewRouter()
 	// Order matters: each middleware wraps the ones after it. The logger sits

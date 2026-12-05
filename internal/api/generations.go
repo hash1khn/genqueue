@@ -43,9 +43,17 @@ type GenerationStore interface {
 	GetGeneration(ctx context.Context, tenantID, id string) (store.Generation, error)
 }
 
+// OutputSigner turns a stored output's key into a temporary download URL.
+// *storage.Client implements it.
+type OutputSigner interface {
+	PresignGet(ctx context.Context, key string, ttl time.Duration) (string, error)
+}
+
 type generations struct {
-	store GenerationStore
-	log   *slog.Logger
+	store   GenerationStore
+	outputs OutputSigner // nil: output_url is always null
+	urlTTL  time.Duration
+	log     *slog.Logger
 }
 
 // --- request -----------------------------------------------------------------
@@ -158,7 +166,7 @@ type generationResponse struct {
 	CreatedAt  time.Time  `json:"created_at"`
 	StartedAt  *time.Time `json:"started_at"` // nil pointer → JSON null
 	FinishedAt *time.Time `json:"finished_at"`
-	OutputURL  *string    `json:"output_url"` // presigned URL, from M2
+	OutputURL  *string    `json:"output_url"` // presigned download link, set once the job succeeds
 	Cost       cost       `json:"cost"`
 	LastError  *string    `json:"last_error"`
 }
@@ -311,5 +319,17 @@ func (h *generations) get(w http.ResponseWriter, r *http.Request) {
 		internalError(w, r, h.log, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, toGenerationResponse(g))
+
+	resp := toGenerationResponse(g)
+	if g.OutputKey != nil && h.outputs != nil {
+		// A fresh link on every GET: the bucket stays private, and a leaked link
+		// stops working after urlTTL.
+		url, err := h.outputs.PresignGet(r.Context(), *g.OutputKey, h.urlTTL)
+		if err != nil {
+			h.log.ErrorContext(r.Context(), "presign output", "generation_id", g.ID, "err", err)
+		} else {
+			resp.OutputURL = &url
+		}
+	}
+	writeJSON(w, http.StatusOK, resp)
 }

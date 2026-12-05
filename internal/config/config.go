@@ -9,16 +9,48 @@ import (
 	"github.com/caarlos0/env/v11"
 )
 
-// Config holds everything the API needs to start. Each field is filled from the
-// environment variable named in its `env` tag; `envDefault` applies when the
-// variable is unset, and `required,notEmpty` makes a missing or empty variable an error.
+// Config holds the settings for all three binaries; each one reads the fields
+// it needs. Each field is filled from the environment variable named in its
+// `env` tag; `envDefault` applies when the variable is unset, and
+// `required,notEmpty` makes a missing or empty variable an error.
 type Config struct {
+	// Shared
+	DatabaseURL string     `env:"DATABASE_URL,required,notEmpty"`
+	DBSchema    string     `env:"DB_SCHEMA"   envDefault:"genqueue"`
+	RedisURL    string     `env:"REDIS_URL,required,notEmpty"`
+	LogLevel    slog.Level `env:"LOG_LEVEL"   envDefault:"info"`
+	// LeaseTTL is how long a worker's claim on a job lasts without a heartbeat.
+	// Workers and the reconciler must agree on it, so it lives here.
+	LeaseTTL time.Duration `env:"LEASE_TTL" envDefault:"30s"`
+
+	// API
 	HTTPAddr        string        `env:"HTTP_ADDR"        envDefault:":8080"`
-	DatabaseURL     string        `env:"DATABASE_URL,required,notEmpty"`
-	DBSchema        string        `env:"DB_SCHEMA"        envDefault:"genqueue"`
-	RedisURL        string        `env:"REDIS_URL,required,notEmpty"`
-	LogLevel        slog.Level    `env:"LOG_LEVEL"        envDefault:"info"`
 	ShutdownTimeout time.Duration `env:"SHUTDOWN_TIMEOUT" envDefault:"10s"`
+
+	// Worker
+	WorkerID          string        `env:"WORKER_ID"` // empty: a random one is generated
+	Workers           int           `env:"WORKERS"            envDefault:"4"`
+	WorkerBlockMS     int           `env:"WORKER_BLOCK_MS"    envDefault:"2000"`
+	AutoclaimInterval time.Duration `env:"AUTOCLAIM_INTERVAL" envDefault:"15s"`
+	AutoclaimMinIdle  time.Duration `env:"AUTOCLAIM_MIN_IDLE" envDefault:"60s"`
+	ShutdownGrace     time.Duration `env:"WORKER_SHUTDOWN_GRACE" envDefault:"30s"`
+	// Mock provider knobs, so load tests can make it slower or flakier.
+	MockLatencyScale float64 `env:"MOCK_LATENCY_SCALE" envDefault:"1"`
+	MockFailureScale float64 `env:"MOCK_FAILURE_SCALE" envDefault:"1"`
+
+	// Relay
+	RelayInterval        time.Duration `env:"RELAY_INTERVAL"         envDefault:"100ms"`
+	ReconcileInterval    time.Duration `env:"RECONCILE_INTERVAL"     envDefault:"30s"`
+	ReconcileQueuedAfter time.Duration `env:"RECONCILE_QUEUED_AFTER" envDefault:"15m"`
+	ReconcileLeaseAfter  time.Duration `env:"RECONCILE_LEASE_AFTER"  envDefault:"10m"`
+
+	// Object storage (S3 API): RustFS locally, R2 for the hosted demo.
+	S3Endpoint        string        `env:"S3_ENDPOINT"`
+	S3Region          string        `env:"S3_REGION"      envDefault:"us-east-1"`
+	S3Bucket          string        `env:"S3_BUCKET"      envDefault:"genqueue-outputs"`
+	S3AccessKeyID     string        `env:"S3_ACCESS_KEY_ID"`
+	S3SecretAccessKey string        `env:"S3_SECRET_ACCESS_KEY"`
+	OutputURLTTL      time.Duration `env:"OUTPUT_URL_TTL" envDefault:"15m"`
 }
 
 // Load reads Config from the environment.

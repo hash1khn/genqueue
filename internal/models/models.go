@@ -28,6 +28,8 @@ var registry = map[string]Model{
 	"mock-image-fast": {Name: "mock-image-fast", Kind: KindImage, USDPerGPUSecond: 0.0004, Timeout: 30 * time.Second},
 	"mock-image-hq":   {Name: "mock-image-hq", Kind: KindImage, USDPerGPUSecond: 0.0006, Timeout: 60 * time.Second},
 	"mock-video-5s":   {Name: "mock-video-5s", Kind: KindVideo, USDPerGPUSecond: 0.0012, Timeout: 120 * time.Second},
+	// Runs ~90s, past the 60s XAUTOCLAIM threshold: proves a long job isn't run twice.
+	"mock-image-slow": {Name: "mock-image-slow", Kind: KindImage, USDPerGPUSecond: 0.0004, Timeout: 150 * time.Second},
 }
 
 // Lookup returns the model with the given name. The second result reports

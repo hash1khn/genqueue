@@ -1,4 +1,4 @@
-# Local development stack. MinIO is added in M2; Prometheus, Grafana and Jaeger in M4.
+# Local development stack. Prometheus, Grafana and Jaeger are added in M4.
 #   make up      start and wait until healthy
 #   make down    stop (data is kept in the named volumes)
 name: genqueue
@@ -35,6 +35,29 @@ services:
       retries: 10
     restart: unless-stopped
 
+  # S3-compatible object storage for generated outputs. RustFS rather than MinIO:
+  # MinIO stopped publishing community Docker images in late 2025. RustFS speaks
+  # the same S3 API, so the code is identical against RustFS, R2 or AWS S3.
+  # Console: http://localhost:9001 (login genqueue / genqueue-secret).
+  rustfs:
+    image: rustfs/rustfs:1.0.7
+    environment:
+      RUSTFS_ACCESS_KEY: genqueue
+      RUSTFS_SECRET_KEY: genqueue-secret
+      RUSTFS_CONSOLE_ENABLE: "true"
+    ports:
+      - "127.0.0.1:9000:9000"   # S3 API
+      - "127.0.0.1:9001:9001"   # web console
+    volumes:
+      - s3data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:9000/health/ready"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
 volumes:
   pgdata:
   redisdata:
+  s3data:

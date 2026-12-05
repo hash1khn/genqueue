@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io/fs"
 	"log/slog"
 	"net/http"
 	"os"
@@ -13,14 +12,10 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/joho/godotenv"
-	"github.com/redis/go-redis/v9"
-
 	"github.com/hash1khn/genqueue/internal/api"
 	"github.com/hash1khn/genqueue/internal/auth"
-	"github.com/hash1khn/genqueue/internal/config"
-	"github.com/hash1khn/genqueue/internal/store"
-	"github.com/hash1khn/genqueue/internal/telemetry"
+	"github.com/hash1khn/genqueue/internal/bootstrap"
+	"github.com/hash1khn/genqueue/internal/storage"
 )
 
 // tenantCacheTTL is how long a resolved API key is trusted before Postgres is
@@ -37,44 +32,23 @@ func main() {
 // run holds the real program. Returning an error (instead of calling os.Exit
 // deep inside) means every defer below runs, so connections close cleanly.
 func run() error {
-	// Load .env for local development. A missing file is fine: in production
-	// the variables come from the real environment. Existing variables win.
-	if err := godotenv.Load(); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return fmt.Errorf("load .env: %w", err)
-	}
-
-	cfg, err := config.Load()
-	if err != nil {
-		return err
-	}
-
-	logger := telemetry.NewLogger(cfg.LogLevel)
-	slog.SetDefault(logger)
-	redis.SetLogger(telemetry.RedisLogger{Log: logger})
-
 	// ctx is cancelled on Ctrl-C (SIGINT) or SIGTERM (what Docker/Kubernetes send).
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	// Give startup connections a deadline so a dead database fails fast
-	// instead of hanging forever.
-	startCtx, startCancel := context.WithTimeout(ctx, 10*time.Second)
-	defer startCancel()
-
-	db, err := store.New(startCtx, cfg.DatabaseURL, cfg.DBSchema)
+	deps, err := bootstrap.Start(ctx, "api")
 	if err != nil {
 		return err
 	}
-	defer db.Close()
+	defer deps.Close()
+	cfg, logger, db, rdb := deps.Config, deps.Log, deps.DB, deps.Redis
 
-	redisOpts, err := redis.ParseURL(cfg.RedisURL)
+	outputs, err := storage.New(storage.Config{
+		Endpoint: cfg.S3Endpoint, Region: cfg.S3Region, Bucket: cfg.S3Bucket,
+		AccessKeyID: cfg.S3AccessKeyID, SecretAccessKey: cfg.S3SecretAccessKey,
+	})
 	if err != nil {
-		return fmt.Errorf("parse redis url: %w", err)
-	}
-	rdb := redis.NewClient(redisOpts)
-	defer rdb.Close()
-	if err := rdb.Ping(startCtx).Err(); err != nil {
-		return fmt.Errorf("ping redis: %w", err)
+		return err
 	}
 
 	srv := &http.Server{
@@ -85,8 +59,10 @@ func run() error {
 				"postgres": db.Ping, // a method value: db.Ping already matches func(context.Context) error
 				"redis":    func(ctx context.Context) error { return rdb.Ping(ctx).Err() },
 			},
-			Auth:        auth.New(db.TenantByKeyHash, tenantCacheTTL),
-			Generations: db, // *store.Store satisfies api.GenerationStore
+			Auth:         auth.New(db.TenantByKeyHash, tenantCacheTTL),
+			Generations:  db, // *store.Store satisfies api.GenerationStore
+			Outputs:      outputs,
+			OutputURLTTL: cfg.OutputURLTTL,
 		}),
 		ReadHeaderTimeout: 5 * time.Second, // stops clients that open connections and send headers slowly
 		IdleTimeout:       60 * time.Second,
