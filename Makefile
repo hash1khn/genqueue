@@ -9,7 +9,7 @@ DATABASE_URL ?= postgres://genqueue:genqueue@localhost:5432/genqueue?sslmode=dis
 GOOSE := goose -dir $(MIGRATIONS_DIR) postgres "$(DATABASE_URL)"
 
 .DEFAULT_GOAL := help
-.PHONY: help up down logs psql migrate migrate-down check-goose
+.PHONY: help up down logs psql migrate migrate-down test check-goose
 
 help: ## List targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-14s %s\n", $$1, $$2}'
@@ -31,6 +31,9 @@ migrate: check-goose ## Apply all pending migrations
 
 migrate-down: check-goose ## Roll back the most recent migration
 	$(GOOSE) down
+
+test: ## Run all tests with the race detector
+	go test -race ./...
 
 check-goose:
 	@command -v goose >/dev/null 2>&1 || { \
