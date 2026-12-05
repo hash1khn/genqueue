@@ -153,7 +153,7 @@ Go · chi · pgx · PostgreSQL · Redis Streams · MinIO (S3 API) · Prometheus 
 
 ## Roadmap
 
-- [ ] M1: API, idempotent submission, Postgres schema
+- [x] M1: API, idempotent submission, Postgres schema
 - [ ] M2: Outbox relay, Redis Streams, worker pool, mock GPU provider, crash recovery
 - [ ] M3: Retries + DLQ, cancellation, priority lanes, admission control, graceful shutdown
 - [ ] M4: Metrics, tracing, SSE, k6 benchmarks, ADRs

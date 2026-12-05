@@ -17,9 +17,15 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"github.com/hash1khn/genqueue/internal/api"
+	"github.com/hash1khn/genqueue/internal/auth"
 	"github.com/hash1khn/genqueue/internal/config"
 	"github.com/hash1khn/genqueue/internal/store"
+	"github.com/hash1khn/genqueue/internal/telemetry"
 )
+
+// tenantCacheTTL is how long a resolved API key is trusted before Postgres is
+// asked again. A revoked key keeps working for at most this long.
+const tenantCacheTTL = 60 * time.Second
 
 func main() {
 	if err := run(); err != nil {
@@ -42,8 +48,9 @@ func run() error {
 		return err
 	}
 
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: cfg.LogLevel}))
+	logger := telemetry.NewLogger(cfg.LogLevel)
 	slog.SetDefault(logger)
+	redis.SetLogger(telemetry.RedisLogger{Log: logger})
 
 	// ctx is cancelled on Ctrl-C (SIGINT) or SIGTERM (what Docker/Kubernetes send).
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -78,6 +85,8 @@ func run() error {
 				"postgres": db.Ping, // a method value: db.Ping already matches func(context.Context) error
 				"redis":    func(ctx context.Context) error { return rdb.Ping(ctx).Err() },
 			},
+			Auth:        auth.New(db.TenantByKeyHash, tenantCacheTTL),
+			Generations: db, // *store.Store satisfies api.GenerationStore
 		}),
 		ReadHeaderTimeout: 5 * time.Second, // stops clients that open connections and send headers slowly
 		IdleTimeout:       60 * time.Second,

@@ -1,0 +1,315 @@
+package api
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"math"
+	"net/http"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
+
+	"github.com/hash1khn/genqueue/internal/models"
+	"github.com/hash1khn/genqueue/internal/store"
+)
+
+const (
+	maxBodyBytes          = 64 << 10 // 64 KiB: `<<` is a bit shift, 64 × 1024
+	maxIdempotencyKeyLen  = 255
+	maxPromptChars        = 2000
+	defaultSize           = 1024
+	minSize, maxSize      = 256, 2048
+	sizeStep              = 64
+	laneHigh, laneLow     = "high", "low"
+	idempotencyKeyHeader  = "Idempotency-Key"
+	generationsPathPrefix = "/v1/generations/"
+)
+
+// GenerationStore is what these handlers need from the database. It's declared
+// here, where it's used, rather than in the store package: *store.Store
+// satisfies it automatically, and tests can pass a small in-memory fake.
+type GenerationStore interface {
+	GetByIdempotencyKey(ctx context.Context, tenantID, key string) (store.Generation, error)
+	CreateGeneration(ctx context.Context, n store.NewGeneration) (store.Generation, bool, error)
+	GetGeneration(ctx context.Context, tenantID, id string) (store.Generation, error)
+}
+
+type generations struct {
+	store GenerationStore
+	log   *slog.Logger
+}
+
+// --- request -----------------------------------------------------------------
+
+type createRequest struct {
+	Model  string `json:"model"`
+	Prompt string `json:"prompt"`
+	Params params `json:"params"`
+}
+
+type params struct {
+	Width  int    `json:"width"`
+	Height int    `json:"height"`
+	Seed   *int64 `json:"seed,omitempty"` // pointer so "not given" differs from 0
+}
+
+// normalize fills in defaults and validates. Defaults are applied before
+// hashing, so {} and {"width":1024,"height":1024} count as the same request.
+func (req *createRequest) normalize() error {
+	if _, ok := models.Lookup(req.Model); !ok {
+		return fmt.Errorf("unknown model %q; available: %s", req.Model, strings.Join(models.Names(), ", "))
+	}
+	if strings.TrimSpace(req.Prompt) == "" {
+		return errors.New("prompt is required")
+	}
+	if n := utf8.RuneCountInString(req.Prompt); n > maxPromptChars { // characters, not bytes
+		return fmt.Errorf("prompt is %d characters; the maximum is %d", n, maxPromptChars)
+	}
+
+	if req.Params.Width == 0 {
+		req.Params.Width = defaultSize
+	}
+	if req.Params.Height == 0 {
+		req.Params.Height = defaultSize
+	}
+	// A slice, not a map: map iteration order is random, and the error message
+	// should be the same every time for the same input.
+	sizes := []struct {
+		name  string
+		value int
+	}{{"width", req.Params.Width}, {"height", req.Params.Height}}
+	for _, s := range sizes {
+		if s.value < minSize || s.value > maxSize || s.value%sizeStep != 0 {
+			return fmt.Errorf("params.%s must be a multiple of %d between %d and %d", s.name, sizeStep, minSize, maxSize)
+		}
+	}
+	if req.Params.Seed != nil && *req.Params.Seed < 0 {
+		return errors.New("params.seed must be zero or positive")
+	}
+	return nil
+}
+
+// fingerprint returns the canonical request hash and the params as JSON.
+// Re-encoding the parsed struct is what makes it canonical: field order is the
+// struct's, whitespace is gone, and key order in the client's JSON doesn't matter.
+func (req createRequest) fingerprint() (hash []byte, paramsJSON []byte, err error) {
+	canonical, err := json.Marshal(req)
+	if err != nil {
+		return nil, nil, err
+	}
+	sum := sha256.Sum256(canonical)
+
+	paramsJSON, err = json.Marshal(req.Params)
+	if err != nil {
+		return nil, nil, err
+	}
+	return sum[:], paramsJSON, nil
+}
+
+// decodeJSON reads exactly one JSON object from the body into dst, rejecting
+// unknown fields, trailing data and bodies over maxBodyBytes.
+func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) (status int, err error) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields() // a typo like "promt" becomes a 400, not a silently ignored field
+
+	if err := dec.Decode(dst); err != nil {
+		var tooBig *http.MaxBytesError
+		if errors.As(err, &tooBig) {
+			return http.StatusRequestEntityTooLarge, fmt.Errorf("body is larger than %d bytes", maxBodyBytes)
+		}
+		return http.StatusBadRequest, fmt.Errorf("invalid JSON body: %w", err)
+	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		return http.StatusBadRequest, errors.New("body must contain a single JSON object")
+	}
+	return 0, nil
+}
+
+// --- responses ---------------------------------------------------------------
+
+type createResponse struct {
+	ID     string `json:"id"`
+	Status string `json:"status"`
+	Lane   string `json:"lane"`
+	Links  links  `json:"links"`
+}
+
+type links struct {
+	Self   string `json:"self"`
+	Events string `json:"events"`
+}
+
+type generationResponse struct {
+	ID         string     `json:"id"`
+	Status     string     `json:"status"`
+	Model      string     `json:"model"`
+	Lane       string     `json:"lane"`
+	Attempts   int        `json:"attempts"`
+	CreatedAt  time.Time  `json:"created_at"`
+	StartedAt  *time.Time `json:"started_at"` // nil pointer → JSON null
+	FinishedAt *time.Time `json:"finished_at"`
+	OutputURL  *string    `json:"output_url"` // presigned URL, from M2
+	Cost       cost       `json:"cost"`
+	LastError  *string    `json:"last_error"`
+}
+
+type cost struct {
+	GPUSeconds       float64 `json:"gpu_seconds"`
+	WastedGPUSeconds float64 `json:"wasted_gpu_seconds"`
+	USD              float64 `json:"usd"`
+}
+
+func toCreateResponse(g store.Generation) createResponse {
+	self := generationsPathPrefix + g.ID
+	return createResponse{
+		ID: g.ID, Status: g.Status, Lane: g.Lane,
+		Links: links{Self: self, Events: self + "/events"},
+	}
+}
+
+func toGenerationResponse(g store.Generation) generationResponse {
+	gpuSeconds := float64(g.GPUMsTotal) / 1000
+	var usd float64
+	if m, ok := models.Lookup(g.Model); ok {
+		usd = round(gpuSeconds*m.USDPerGPUSecond, 6)
+	}
+	return generationResponse{
+		ID: g.ID, Status: g.Status, Model: g.Model, Lane: g.Lane, Attempts: g.Attempts,
+		CreatedAt: g.CreatedAt, StartedAt: g.StartedAt, FinishedAt: g.FinishedAt,
+		Cost: cost{
+			GPUSeconds:       gpuSeconds,
+			WastedGPUSeconds: float64(g.WastedGPUMs) / 1000,
+			USD:              usd,
+		},
+		LastError: g.LastError,
+	}
+}
+
+func round(x float64, places int) float64 {
+	p := math.Pow10(places)
+	return math.Round(x*p) / p
+}
+
+func laneFor(tier string) string {
+	if tier == store.TierPro {
+		return laneHigh
+	}
+	return laneLow
+}
+
+// --- handlers ----------------------------------------------------------------
+
+// create handles POST /v1/generations.
+func (h *generations) create(w http.ResponseWriter, r *http.Request) {
+	tenant := tenantFrom(r)
+
+	key := r.Header.Get(idempotencyKeyHeader)
+	if key == "" {
+		writeError(w, http.StatusBadRequest, codeInvalidRequest, "the Idempotency-Key header is required")
+		return
+	}
+	if utf8.RuneCountInString(key) > maxIdempotencyKeyLen {
+		writeError(w, http.StatusBadRequest, codeInvalidRequest,
+			fmt.Sprintf("Idempotency-Key must be at most %d characters", maxIdempotencyKeyLen))
+		return
+	}
+
+	var req createRequest
+	if status, err := decodeJSON(w, r, &req); err != nil {
+		code := codeInvalidRequest
+		if status == http.StatusRequestEntityTooLarge {
+			code = codeRequestTooLarge
+		}
+		writeError(w, status, code, err.Error())
+		return
+	}
+	if err := req.normalize(); err != nil {
+		writeError(w, http.StatusBadRequest, codeInvalidRequest, err.Error())
+		return
+	}
+	reqHash, paramsJSON, err := req.fingerprint()
+	if err != nil {
+		internalError(w, r, h.log, err)
+		return
+	}
+
+	// Fast path for retries: if the key is already used, answer without writing.
+	existing, err := h.store.GetByIdempotencyKey(r.Context(), tenant.ID, key)
+	switch {
+	case err == nil:
+		h.replay(w, existing, reqHash)
+		return
+	case !errors.Is(err, store.ErrNotFound):
+		internalError(w, r, h.log, err)
+		return
+	}
+
+	// M3: rate limiting and admission control go here, before any write.
+
+	g, created, err := h.store.CreateGeneration(r.Context(), store.NewGeneration{
+		TenantID:       tenant.ID,
+		IdempotencyKey: key,
+		RequestHash:    reqHash,
+		Model:          req.Model,
+		Prompt:         req.Prompt,
+		Params:         paramsJSON,
+		Lane:           laneFor(tenant.Tier),
+	})
+	if err != nil {
+		internalError(w, r, h.log, err)
+		return
+	}
+	if !created { // lost a race with a concurrent identical request
+		h.replay(w, g, reqHash)
+		return
+	}
+
+	w.Header().Set("Location", generationsPathPrefix+g.ID)
+	writeJSON(w, http.StatusAccepted, toCreateResponse(g))
+}
+
+// replay answers a request whose idempotency key was already used: the
+// original job if the body matches, 409 if the key is being reused for
+// something different.
+func (h *generations) replay(w http.ResponseWriter, g store.Generation, reqHash []byte) {
+	if !bytes.Equal(g.RequestHash, reqHash) {
+		writeError(w, http.StatusConflict, codeIdempotencyKeyReused,
+			"this Idempotency-Key was already used with a different request body")
+		return
+	}
+	writeJSON(w, http.StatusOK, toCreateResponse(g))
+}
+
+// get handles GET /v1/generations/{id}.
+func (h *generations) get(w http.ResponseWriter, r *http.Request) {
+	tenant := tenantFrom(r)
+	id := chi.URLParam(r, "id")
+
+	// Not a UUID → it can't exist. Answer 404 here rather than sending
+	// Postgres a value it would reject with an error.
+	if _, err := uuid.Parse(id); err != nil {
+		writeError(w, http.StatusNotFound, codeNotFound, "generation not found")
+		return
+	}
+
+	g, err := h.store.GetGeneration(r.Context(), tenant.ID, id)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, codeNotFound, "generation not found")
+		return
+	}
+	if err != nil {
+		internalError(w, r, h.log, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, toGenerationResponse(g))
+}
