@@ -3,11 +3,22 @@ package store
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
+
+// ErrNotFound is returned when a lookup matches no row. Callers check it with
+// errors.Is, so they never depend on pgx's own error values.
+var ErrNotFound = errors.New("not found")
+
+// querier is the one method shared by *pgxpool.Pool and pgx.Tx, so a helper
+// can run either inside or outside a transaction.
+type querier interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
 
 // Store wraps a connection pool. Query methods (CreateGeneration, ClaimJob, ...)
 // will be added as methods on Store, so callers never touch SQL or pgx directly.
