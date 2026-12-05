@@ -1,0 +1,153 @@
+# genqueue
+
+**A cost-aware job pipeline for GenAI inference, written in Go.**
+
+Image and video generation is slow (seconds to minutes), expensive (GPU time), and flaky (provider timeouts, rate limits, OOMs). A plain synchronous API breaks down quickly under those conditions: requests time out, double-clicks pay for inference twice, a traffic spike makes everyone wait, and failed jobs disappear without a trace.
+
+genqueue is my exploration of how to design the async layer that sits between users and GPUs: admission control, priority lanes, idempotent submission, retries that don't waste money, and enough observability to know what every generation actually cost.
+
+> **Status:** 🚧 under active development. Benchmarks below will be filled in from real k6 runs, not estimates.
+
+---
+
+## Features (planned)
+
+Items are ticked off in the [roadmap](#roadmap) as they land.
+
+- **Idempotent submission**: `Idempotency-Key` header; replays return the original job, conflicting bodies are rejected. No double-billing.
+- **Priority lanes**: paid traffic is served first, with weighted scheduling so free traffic is never starved.
+- **Backpressure**: when the queue is too deep, the API returns `429` with a computed `Retry-After` instead of letting latency grow without limit.
+- **Per-tenant limits**: rate limit (requests/min) and max in-flight jobs per tenant.
+- **Reliable delivery**: transactional outbox (Postgres → Redis Streams), at-least-once delivery, idempotent workers, lease-based crash recovery.
+- **Smart retries**: transient vs permanent error classification, exponential backoff with full jitter, durable delayed retries, dead-letter queue with replay.
+- **Cancellation**: cancel queued jobs instantly; running jobs stop via context cancellation.
+- **Live status**: Server-Sent Events, scaled across API instances via Redis Pub/Sub.
+- **Cost accounting**: GPU-seconds per attempt, per tenant and per model, including **wasted** GPU time on failed attempts.
+- **Observability**: Prometheus metrics, Grafana dashboard, OpenTelemetry traces across API → relay → worker.
+- **Agent-ready**: an MCP server (TypeScript) so AI agents can submit, track, and cancel generations as tools.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    client["Client / AI agent (MCP)"]
+    api["API (Go)"]
+    pg[("PostgreSQL<br/>jobs · outbox · attempts")]
+    relay["Relay<br/>outbox → streams"]
+    streams[["Redis Streams<br/>gen:q:high · gen:q:low"]]
+    workers["Worker pool (Go)"]
+    provider["Inference provider<br/>mock GPU · Replicate"]
+    s3[("MinIO / S3")]
+    dlq[["gen:q:dead"]]
+    pubsub(("Redis Pub/Sub"))
+
+    client -- "POST /v1/generations" --> api
+    api -- "1 tx: job + outbox row" --> pg
+    relay -- "poll · SKIP LOCKED" --> pg
+    relay -- "XADD" --> streams
+    streams -- "XREADGROUP" --> workers
+    workers --> provider
+    workers -- "PUT output" --> s3
+    workers -- "status · cost · retries via outbox" --> pg
+    workers -- "permanent / exhausted" --> dlq
+    workers -- "status events" --> pubsub
+    pubsub --> api
+    api -- "SSE" --> client
+```
+
+**PostgreSQL is the source of truth; Redis is the transport.** If Redis loses messages, a reconciler re-enqueues stuck jobs from Postgres. Full design: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
+
+## Quickstart
+
+```bash
+git clone https://github.com/hash1khn/genqueue && cd genqueue
+cp .env.example .env   # fill in Postgres, Redis and S3 URLs
+make migrate           # apply migrations + seed two demo tenants (pro, free)
+make run               # api, relay, and workers
+```
+
+genqueue runs against hosted services (Supabase Postgres, Upstash Redis, Cloudflare R2) or a local docker-compose stack (`make up`). Configuration is env-only, so switching between them means changing `.env`. See [Infrastructure](docs/ARCHITECTURE.md#infrastructure) for each provider's constraints.
+
+Submit a generation:
+
+```bash
+curl -s -X POST localhost:8080/v1/generations \
+  -H "Authorization: Bearer gq_demo_pro" \
+  -H "Idempotency-Key: $(uuidgen)" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"mock-image-fast","prompt":"a lighthouse at dusk, watercolor"}'
+```
+
+```json
+{
+  "id": "0193a7c2-...",
+  "status": "queued",
+  "lane": "high",
+  "links": {
+    "self": "/v1/generations/0193a7c2-...",
+    "events": "/v1/generations/0193a7c2-.../events"
+  }
+}
+```
+
+Watch it live:
+
+```bash
+curl -N localhost:8080/v1/generations/0193a7c2-.../events -H "Authorization: Bearer gq_demo_pro"
+```
+
+## API
+
+| Method | Path | Purpose |
+|---|---|---|
+| `POST` | `/v1/generations` | Submit a job (requires `Idempotency-Key`) |
+| `GET` | `/v1/generations/{id}` | Job status, output URL, attempts, cost |
+| `GET` | `/v1/generations/{id}/events` | Live status via SSE |
+| `DELETE` | `/v1/generations/{id}` | Cancel |
+| `GET` | `/healthz`, `/readyz`, `/metrics` | Ops |
+
+## Benchmarks
+
+<!-- TODO: fill from k6 runs. Record hardware, worker count, and mock latency profile. -->
+
+| Scenario | Load | Throughput | p95 queue wait | p95 end-to-end | Rejected (429) | Notes |
+|---|---|---|---|---|---|---|
+| Steady state | _TBD_ rps | | | | | |
+| Burst (backpressure) | _TBD_ rps for 30s | | | | | |
+| Provider 20% transient failures | | | | | | wasted GPU-s: |
+| Kill a worker mid-job | | | | | | recovery time: |
+
+Hardware: _TBD_ · Workers: _TBD_ · Scripts: [`loadtest/`](loadtest/)
+
+## Design decisions
+
+Each decision is recorded as an ADR with the alternatives I rejected:
+
+- [ADR-0001](docs/adr/0001-postgres-source-of-truth-redis-transport.md): Postgres as source of truth, Redis Streams as transport
+- [ADR-0002](docs/adr/0002-transactional-outbox.md): Transactional outbox instead of dual writes
+- [ADR-0003](docs/adr/0003-at-least-once-idempotent-workers.md): At-least-once delivery + idempotent workers
+- [ADR-0004](docs/adr/0004-priority-lanes-weighted-reads.md): Priority lanes with weighted reads
+- [ADR-0005](docs/adr/0005-admission-control.md): Admission control instead of unbounded queues
+- [ADR-0006](docs/adr/0006-durable-delayed-retries.md): Durable delayed retries via the outbox
+
+## Observability
+
+Grafana dashboard (`deploy/grafana/`) shows queue depth per lane, queue-wait and run-time histograms, admission rejections by reason, retry and DLQ rates, and GPU-seconds spent vs wasted per model.
+
+<!-- TODO: dashboard screenshot -->
+
+## Tech
+
+Go · chi · pgx · PostgreSQL · Redis Streams · MinIO (S3 API) · Prometheus · Grafana · OpenTelemetry · Docker Compose · k6 · TypeScript (MCP server)
+
+## Roadmap
+
+- [ ] M1: API, idempotent submission, Postgres schema
+- [ ] M2: Outbox relay, Redis Streams, worker pool, mock GPU provider, crash recovery
+- [ ] M3: Retries + DLQ, cancellation, priority lanes, admission control, graceful shutdown
+- [ ] M4: Metrics, tracing, SSE, k6 benchmarks, ADRs
+- [ ] M5: MCP server, real provider adapter, signed webhooks, Kubernetes + queue-depth autoscaling
+
+## License
+
+MIT
