@@ -37,7 +37,7 @@ flowchart LR
     streams[["Redis Streams<br/>gen:q:high · gen:q:low"]]
     workers["Worker pool (Go)"]
     provider["Inference provider<br/>mock GPU · Replicate"]
-    s3[("MinIO / S3")]
+    s3[("S3 · RustFS locally")]
     dlq[["gen:q:dead"]]
     pubsub(("Redis Pub/Sub"))
 
@@ -59,23 +59,18 @@ flowchart LR
 
 ## Quickstart
 
-```bash
 Prerequisites: Go 1.27+, Docker, and [goose](https://github.com/pressly/goose) (`go install github.com/pressly/goose/v3/cmd/goose@latest`).
 
 ```bash
 git clone https://github.com/hash1khn/genqueue && cd genqueue
 
-docker compose -f deploy/docker-compose.yml up -d --wait   # Postgres 16 + Redis 7 (or: make up)
-cp .env.example .env                                       # defaults point at the local stack
-
-# apply migrations + seed two demo tenants (pro, free)  (or: make migrate)
-goose -dir migrations postgres "postgres://genqueue:genqueue@localhost:5432/genqueue?sslmode=disable" up
-
-# in three terminals
-go run ./cmd/api
-go run ./cmd/relay
-go run ./cmd/worker
+cp .env.example .env   # defaults point at the local stack
+make up                # Postgres 16, Redis 7 and RustFS (S3), waits until healthy
+make migrate           # schema + two demo tenants (pro, free)
+make run               # api, relay and worker together; Ctrl-C stops all three
 ```
+
+Or run each binary in its own terminal: `make run-api`, `make run-relay`, `make run-worker`. Start more workers with a distinct `WORKER_ID` each. Outputs are stored in RustFS; its console is at http://localhost:9001 (`genqueue` / `genqueue-secret`).
 
 Development and benchmarks run on the local stack. Configuration is env-only, so a hosted setup (Supabase, Upstash, Cloudflare R2) is a matter of changing `.env`; it is used only for a live demo. See [Hosted deployment](docs/ARCHITECTURE.md#hosted-deployment-m5). Run `make` to list the dev targets.
 
@@ -112,10 +107,28 @@ curl -N localhost:8080/v1/generations/0193a7c2-.../events -H "Authorization: Bea
 | Method | Path | Purpose |
 |---|---|---|
 | `POST` | `/v1/generations` | Submit a job (requires `Idempotency-Key`) |
-| `GET` | `/v1/generations/{id}` | Job status, output URL, attempts, cost |
-| `GET` | `/v1/generations/{id}/events` | Live status via SSE |
-| `DELETE` | `/v1/generations/{id}` | Cancel |
-| `GET` | `/healthz`, `/readyz`, `/metrics` | Ops |
+| `GET` | `/v1/generations/{id}` | Job status, presigned output URL, attempts, cost |
+| `GET` | `/v1/generations/{id}/events` | Live status via SSE _(M4)_ |
+| `DELETE` | `/v1/generations/{id}` | Cancel _(M3)_ |
+| `GET` | `/healthz`, `/readyz` | Liveness, and readiness (Postgres + Redis) |
+| `GET` | `/metrics` | Prometheus metrics _(M4)_ |
+
+## Testing
+
+```bash
+make test   # unit + integration tests, race detector on, against a separate genqueue_test DB and Redis DB 1
+```
+
+Integration tests run against real Postgres and Redis (they're skipped by a plain `go test ./...` without the stack). Beyond the happy path, they cover the failure cases the design exists for:
+
+- 10 workers claiming the same job at once: exactly one runs it (`SELECT … FOR UPDATE`).
+- Two relays polling together: every outbox row is published exactly once (`SKIP LOCKED`).
+- A worker is killed mid-job: another one takes the message over (`XAUTOCLAIM`), reclaims the job after its lease expires, and finishes it; the lost attempt's GPU time is recorded as an estimate.
+- A job 5× longer than the reclaim threshold runs once, and its message never moves (heartbeat resets its idle time).
+- A worker that lost its lease can't overwrite the new owner's result (fenced writes), whether it notices at a heartbeat or only when saving the outcome.
+- Transient errors retry through the outbox; permanent errors go straight to the DLQ.
+
+The worker tests scale timings down ~100× (300ms leases instead of 30s), so the suite runs in seconds.
 
 ## Benchmarks
 
@@ -149,12 +162,12 @@ Grafana dashboard (`deploy/grafana/`) shows queue depth per lane, queue-wait and
 
 ## Tech
 
-Go · chi · pgx · PostgreSQL · Redis Streams · MinIO (S3 API) · Prometheus · Grafana · OpenTelemetry · Docker Compose · k6 · TypeScript (MCP server)
+Go · chi · pgx · PostgreSQL · Redis Streams · S3 (RustFS locally, Cloudflare R2 hosted) · Prometheus · Grafana · OpenTelemetry · Docker Compose · k6 · TypeScript (MCP server)
 
 ## Roadmap
 
 - [x] M1: API, idempotent submission, Postgres schema
-- [ ] M2: Outbox relay, Redis Streams, worker pool, mock GPU provider, crash recovery
+- [x] M2: Outbox relay, Redis Streams, worker pool, mock GPU provider, S3 outputs, crash recovery
 - [ ] M3: Retries + DLQ, cancellation, priority lanes, admission control, graceful shutdown
 - [ ] M4: Metrics, tracing, SSE, k6 benchmarks, ADRs
 - [ ] M5: MCP server, real provider adapter, signed webhooks, Kubernetes + queue-depth autoscaling

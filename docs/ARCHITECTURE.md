@@ -23,7 +23,7 @@ Every binary is configured only through environment URLs (`DATABASE_URL`, `REDIS
 |---|---|---|
 | Postgres | PostgreSQL 16 | Supabase, via the **session** pooler |
 | Redis | Redis 7, AOF on | Upstash (TLS, `rediss://`) |
-| Object storage | MinIO (added in M2) | Cloudflare R2 (S3 API) |
+| Object storage | RustFS (added in M2; MinIO stopped publishing community images) | Cloudflare R2 (S3 API) |
 | Metrics, traces | Prometheus, Grafana, Jaeger (added in M4) | Grafana Cloud (OTLP) |
 
 Tables live in a dedicated `genqueue` schema in every environment, not `public`. Supabase is the reason (see below), and using the same schema everywhere means migrations and queries don't change between environments.
@@ -68,7 +68,7 @@ genqueue/
 │   ├── outbox/       # relay loop + reconciler
 │   ├── worker/       # pool, lease heartbeat, retry policy
 │   ├── provider/     # Provider interface, mock GPU, Replicate adapter
-│   ├── storage/      # S3/MinIO client, presigned URLs
+│   ├── storage/      # S3 client (RustFS, R2), presigned URLs
 │   ├── ratelimit/    # Redis token bucket (Lua)
 │   ├── admission/    # queue depth + tenant in-flight checks (Lua)
 │   ├── events/       # Pub/Sub publish + SSE streaming
@@ -83,7 +83,7 @@ genqueue/
 └── Makefile
 ```
 
-**Libraries:** `go-chi/chi/v5`, `jackc/pgx/v5`, `pressly/goose/v3`, `redis/go-redis/v9`, `aws/aws-sdk-go-v2` (S3, works with MinIO), `prometheus/client_golang`, `go.opentelemetry.io/otel`, `log/slog` (stdlib), `caarlos0/env`, `testcontainers-go` for integration tests. Optional: `sqlc` for typed queries.
+**Libraries:** `go-chi/chi/v5`, `jackc/pgx/v5`, `pressly/goose/v3`, `redis/go-redis/v9`, `aws/aws-sdk-go-v2` (S3, works with RustFS and R2), `prometheus/client_golang`, `go.opentelemetry.io/otel`, `log/slog` (stdlib), `caarlos0/env`. Integration tests use the compose stack rather than testcontainers (see §8). Optional: `sqlc` for typed queries.
 
 ---
 
@@ -431,7 +431,7 @@ Headers: `Idempotency-Key` (required, ≤ 255 chars).
 {
   "id": "...", "status": "succeeded", "model": "mock-image-fast", "lane": "high",
   "attempts": 2, "created_at": "...", "started_at": "...", "finished_at": "...",
-  "output_url": "https://minio.../outputs/...png?X-Amz-...",
+  "output_url": "http://localhost:9000/genqueue-outputs/outputs/...png?X-Amz-...",
   "cost": { "gpu_seconds": 3.4, "wasted_gpu_seconds": 1.1, "usd": 0.0020 },
   "last_error": null
 }
@@ -498,7 +498,7 @@ Use `slog` JSON with `generation_id`, `tenant_id`, `attempt`, `worker_id` and `t
 ## 8. Testing
 
 - **Unit:** backoff bounds, canonical request hashing, error classification, the Retry-After calculation (including zero throughput), the lane weighting ratio, the claim decision table.
-- **Integration** (testcontainers: Postgres + Redis):
+- **Integration** (`make test`: the compose stack's Postgres and Redis, using a separate `genqueue_test` database and Redis DB 1; skipped when `TEST_DATABASE_URL` / `TEST_REDIS_URL` are unset):
   - the idempotency race: fire 20 identical POSTs concurrently and expect exactly 1 job and `inflight = 1`
   - the tenant concurrency race: fire `max_in_flight + 10` distinct POSTs concurrently and expect exactly `max_in_flight` admitted
   - the claim under concurrent workers
@@ -534,7 +534,7 @@ After each run, `make verify` checks the invariants with SQL and Redis:
 - **Done when:** the same key returns the same job, a different body gives 409, and the concurrent-duplicate test produces exactly 1 row.
 
 ### M2: Outbox → Streams → Worker
-- **Build:** relay with `SKIP LOCKED`, stream publish/consume, the claim transaction and decision table, attempt rows at claim time, lease heartbeat (with `XCLAIM` idle reset), fenced outcome writes, mock provider producing a real PNG, MinIO added to the compose stack, MinIO upload, presigned URLs, `XAUTOCLAIM`, reconciler.
+- **Build:** relay with `SKIP LOCKED`, stream publish/consume, the claim transaction and decision table, attempt rows at claim time, lease heartbeat (with `XCLAIM` idle reset), fenced outcome writes, mock provider producing a real PNG, RustFS added to the compose stack, S3 upload, presigned URLs, `XAUTOCLAIM`, reconciler.
 - **Done when:** a job goes from `queued` to `succeeded` with a viewable image; `docker kill`ing a worker mid-job leads another worker to finish it after the lease expires, with the lost attempt's GPU time recorded; a job running longer than 60s is never run twice.
 
 ### M3: Reliability + fairness
