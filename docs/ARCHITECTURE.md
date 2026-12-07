@@ -332,22 +332,26 @@ An output this worker already uploaded is harmless: the key is deterministic, so
 
 ### 4.4 Cancellation
 
-`DELETE /v1/generations/{id}` starts with one conditional update:
+`DELETE /v1/generations/{id}` (`Store.Cancel`) locks the row, the same lock the claim takes, and decides in one transaction:
 
 ```sql
-UPDATE generations
-   SET status = 'cancelled', cancel_requested = true, finished_at = now()
- WHERE id = $1 AND tenant_id = $2
-   AND (status IN ('queued', 'retry_scheduled')
-        OR (status = 'running' AND lease_expires_at < now()))   -- worker is dead
-RETURNING status;
+SELECT status, lease_expires_at < now() AS lease_expired
+  FROM generations WHERE id = $1 AND tenant_id = $2 FOR UPDATE;
 ```
 
-- **1 row:** `DECR inflight`, publish `done`, return `200`. If the job was a dead `running` job, close its open attempt as `lease_lost`. Any stream or outbox message for the job will hit a terminal row at claim time and be skipped.
-- **0 rows, job is `running` with a live lease:** `UPDATE ... SET cancel_requested = true WHERE id = $1 AND status = 'running'`, `PUBLISH gen:cancel {id}`, return `202`. The worker cancels the context through Pub/Sub (well under 1s), or through its heartbeat within 10s if the message was missed, and records `cancelled`.
-- **0 rows, terminal state** → `409 already_terminal`. Not found, or another tenant's job → `404`.
+| Row state | Action | Response |
+|---|---|---|
+| `queued`, `retry_scheduled` | `status=cancelled`, `cancel_requested=true`, delete its outbox row (an unpublished job or a scheduled retry) | `200` |
+| `running`, lease expired (dead worker) | Close the open attempt as `lease_lost` (§4.3), then as above | `200` |
+| `running`, lease live | `cancel_requested=true`; after commit `PUBLISH gen:cancel {id}` | `202` |
+| `succeeded`, `failed`, `cancelled` | nothing | `409 already_terminal` |
+| no row (unknown, or another tenant's) | nothing | `404` |
 
-Because the update is conditional and the claim locks the row (`FOR UPDATE`), cancel and claim can't race. Either the claim sees `cancelled` and skips, or the cancel sees `running` and takes the `cancel_requested` path.
+A stream message already published for a cancelled job hits a terminal row at claim time and is acked unrun. After a `200` the API will also `DECR inflight` (with admission control) and publish `done` (with SSE).
+
+**Stopping a running job within 1s.** Each worker process subscribes to `gen:cancel` before it takes any job, and keeps a map from job ID to that job's cancel function. A worker registers the job in the map *before* its claim. If it registered after, a `DELETE` landing between the claim's commit and the registration would publish a signal nobody was listening for. A matching message cancels the job's context with the cause `cancel requested`. The provider returns, and the worker records the attempt as `cancelled` through the usual fenced write. Pub/Sub silently drops messages while a subscriber is disconnected, so the heartbeat's `RETURNING cancel_requested` is the fallback: it stops the job within `LeaseTTL/3` (10s).
+
+**Why cancel and claim can't race:** both take `FOR UPDATE` on the row, so one waits for the other and then sees its result. Either the cancel goes first and the claim finds `cancelled` (stale), or the claim goes first and the cancel finds `running` and only sets `cancel_requested`. Without the lock, the cancel could read `queued`, the claim could start the job, and the cancel's update would then mark it cancelled while a worker was still running it (`TestConcurrentCancelAndClaim`).
 
 ### 4.5 SSE
 

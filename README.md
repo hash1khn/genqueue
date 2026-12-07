@@ -109,7 +109,7 @@ curl -N localhost:8080/v1/generations/0193a7c2-.../events -H "Authorization: Bea
 | `POST` | `/v1/generations` | Submit a job (requires `Idempotency-Key`) |
 | `GET` | `/v1/generations/{id}` | Job status, presigned output URL, attempts, cost |
 | `GET` | `/v1/generations/{id}/events` | Live status via SSE _(M4)_ |
-| `DELETE` | `/v1/generations/{id}` | Cancel _(M3)_ |
+| `DELETE` | `/v1/generations/{id}` | Cancel: `200` if nothing was running it, `202` if its worker has been told to stop |
 | `GET` | `/healthz`, `/readyz` | Liveness, and readiness (Postgres + Redis) |
 | `GET` | `/metrics` | Prometheus metrics _(M4)_ |
 
@@ -130,6 +130,7 @@ Integration tests run against real Postgres and Redis (they're skipped by a plai
 - A job 5× longer than the reclaim threshold runs once, and its message never moves (heartbeat resets its idle time).
 - A worker that lost its lease can't overwrite the new owner's result (fenced writes), whether it notices at a heartbeat or only when saving the outcome.
 - Transient errors retry through the outbox; permanent errors go straight to the DLQ.
+- Cancelling a running job stops it in well under 1s (`gen:cancel` Pub/Sub), and the heartbeat still stops it if that signal is lost. A cancel and a claim racing on the same job never leave a worker running a job marked cancelled.
 
 The worker tests scale timings down ~100× (300ms leases instead of 30s), so the suite runs in seconds.
 

@@ -13,6 +13,7 @@ const (
 	codeUnauthorized         = "unauthorized"
 	codeNotFound             = "not_found"
 	codeIdempotencyKeyReused = "idempotency_key_reused"
+	codeAlreadyTerminal      = "already_terminal"
 	codeInternal             = "internal_error"
 )
 

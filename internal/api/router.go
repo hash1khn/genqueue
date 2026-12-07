@@ -20,14 +20,19 @@ type Deps struct {
 	Checks       map[string]Check // dependency name → readiness check, for /readyz
 	Auth         *auth.Authenticator
 	Generations  GenerationStore
-	Outputs      OutputSigner  // optional; without it output_url stays null
-	OutputURLTTL time.Duration // how long a presigned output link works
+	Outputs      OutputSigner    // optional; without it output_url stays null
+	OutputURLTTL time.Duration   // how long a presigned output link works
+	Cancels      CancelPublisher // optional; without it running jobs stop at their next heartbeat
+	LeaseTTL     time.Duration   // the workers' lease length, to estimate a dead worker's GPU time on cancel
 }
 
 // NewRouter builds the HTTP handler for the API.
 func NewRouter(d Deps) http.Handler {
 	h := &health{checks: d.Checks, timeout: 2 * time.Second, log: d.Logger}
-	g := &generations{store: d.Generations, outputs: d.Outputs, urlTTL: d.OutputURLTTL, log: d.Logger}
+	g := &generations{
+		store: d.Generations, outputs: d.Outputs, urlTTL: d.OutputURLTTL,
+		cancels: d.Cancels, leaseTTL: d.LeaseTTL, log: d.Logger,
+	}
 
 	r := chi.NewRouter()
 	// Order matters: each middleware wraps the ones after it. The logger sits
@@ -44,6 +49,7 @@ func NewRouter(d Deps) http.Handler {
 		r.Use(requireTenant(d.Auth, d.Logger))
 		r.Post("/generations", g.create)
 		r.Get("/generations/{id}", g.get)
+		r.Delete("/generations/{id}", g.cancel)
 	})
 
 	return r

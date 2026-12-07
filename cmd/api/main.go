@@ -15,6 +15,7 @@ import (
 	"github.com/hash1khn/genqueue/internal/api"
 	"github.com/hash1khn/genqueue/internal/auth"
 	"github.com/hash1khn/genqueue/internal/bootstrap"
+	"github.com/hash1khn/genqueue/internal/queue"
 	"github.com/hash1khn/genqueue/internal/storage"
 )
 
@@ -63,6 +64,8 @@ func run() error {
 			Generations:  db, // *store.Store satisfies api.GenerationStore
 			Outputs:      outputs,
 			OutputURLTTL: cfg.OutputURLTTL,
+			Cancels:      queue.New(rdb), // DELETE signals running workers through gen:cancel
+			LeaseTTL:     cfg.LeaseTTL,
 		}),
 		ReadHeaderTimeout: 5 * time.Second, // stops clients that open connections and send headers slowly
 		IdleTimeout:       60 * time.Second,

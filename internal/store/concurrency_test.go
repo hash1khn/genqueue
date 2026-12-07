@@ -124,6 +124,65 @@ func TestConcurrentReclaimClosesLostAttemptOnce(t *testing.T) {
 	}
 }
 
+// A DELETE and a worker's claim reach a queued job at the same moment. Both
+// lock the row, so one goes first and the other sees its result: either the
+// claim wins and the cancel only flags the running job, or the cancel wins and
+// the claim finds a cancelled job. Never a job that is both claimed (a worker
+// is running it) and marked cancelled behind that worker's back.
+func TestConcurrentCancelAndClaim(t *testing.T) {
+	for _, claimFirst := range []bool{true, false} {
+		t.Run(fmt.Sprintf("claim first %v", claimFirst), func(t *testing.T) {
+			s, tn := newTestStore(t)
+			ctx := context.Background()
+			g := create(t, s, tn.ID, "race")
+
+			holder, err := s.pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := holder.Exec(ctx, `SELECT 1 FROM generations WHERE id = $1 FOR UPDATE`, g.ID); err != nil {
+				t.Fatal(err)
+			}
+
+			var (
+				wg                  sync.WaitGroup
+				action              ClaimAction
+				result              CancelResult
+				claimErr, cancelErr error
+			)
+			doClaim := func() { action, _, claimErr = s.Claim(ctx, g.ID, "w1", ttl) }
+			doCancel := func() { result, cancelErr = s.Cancel(ctx, tn.ID, g.ID, ttl) }
+			first, second := doClaim, doCancel
+			if !claimFirst {
+				first, second = doCancel, doClaim
+			}
+			// Queue both on the held lock, in a known order, then let go.
+			wg.Go(first)
+			time.Sleep(150 * time.Millisecond)
+			wg.Go(second)
+			time.Sleep(150 * time.Millisecond)
+			if err := holder.Rollback(ctx); err != nil {
+				t.Fatal(err)
+			}
+			wg.Wait()
+			if claimErr != nil || cancelErr != nil {
+				t.Fatalf("claim err = %v, cancel err = %v", claimErr, cancelErr)
+			}
+
+			st := state(t, s, g.ID)
+			if claimFirst {
+				if action != ClaimRun || result != CancelRequested || st.Status != StatusRunning || !cancelRequested(t, s, g.ID) {
+					t.Errorf("claim = %v, cancel = %v, job = %+v; want run, requested, still running with cancel_requested", action, result, st)
+				}
+			} else {
+				if action != ClaimStale || result != CancelledNow || st.Status != StatusCancelled || st.Attempts != 0 {
+					t.Errorf("claim = %v, cancel = %v, job = %+v; want stale, cancelled, never attempted", action, result, st)
+				}
+			}
+		})
+	}
+}
+
 // Two relays poll at the same time. SKIP LOCKED means each row goes to exactly
 // one of them: every job is published once, none twice, none missed.
 func TestConcurrentRelaysPublishEachRowOnce(t *testing.T) {

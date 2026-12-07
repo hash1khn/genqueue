@@ -41,6 +41,7 @@ type GenerationStore interface {
 	GetByIdempotencyKey(ctx context.Context, tenantID, key string) (store.Generation, error)
 	CreateGeneration(ctx context.Context, n store.NewGeneration) (store.Generation, bool, error)
 	GetGeneration(ctx context.Context, tenantID, id string) (store.Generation, error)
+	Cancel(ctx context.Context, tenantID, id string, leaseTTL time.Duration) (store.CancelResult, error)
 }
 
 // OutputSigner turns a stored output's key into a temporary download URL.
@@ -49,11 +50,19 @@ type OutputSigner interface {
 	PresignGet(ctx context.Context, key string, ttl time.Duration) (string, error)
 }
 
+// CancelPublisher tells workers to stop a running job (PUBLISH gen:cancel).
+// *queue.Queue implements it.
+type CancelPublisher interface {
+	PublishCancel(ctx context.Context, generationID string) error
+}
+
 type generations struct {
-	store   GenerationStore
-	outputs OutputSigner // nil: output_url is always null
-	urlTTL  time.Duration
-	log     *slog.Logger
+	store    GenerationStore
+	outputs  OutputSigner // nil: output_url is always null
+	urlTTL   time.Duration
+	cancels  CancelPublisher // nil: running jobs stop at their worker's next heartbeat
+	leaseTTL time.Duration
+	log      *slog.Logger
 }
 
 // --- request -----------------------------------------------------------------
@@ -332,4 +341,50 @@ func (h *generations) get(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// cancel handles DELETE /v1/generations/{id}. See docs/ARCHITECTURE.md §4.4.
+//
+//	200: cancelled now (it was queued, waiting for a retry, or its worker is dead)
+//	202: a live worker is running it; it has been asked to stop
+func (h *generations) cancel(w http.ResponseWriter, r *http.Request) {
+	tenant := tenantFrom(r)
+	id := chi.URLParam(r, "id")
+	if _, err := uuid.Parse(id); err != nil {
+		writeError(w, http.StatusNotFound, codeNotFound, "generation not found")
+		return
+	}
+
+	result, err := h.store.Cancel(r.Context(), tenant.ID, id, h.leaseTTL)
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		writeError(w, http.StatusNotFound, codeNotFound, "generation not found")
+		return
+	case errors.Is(err, store.ErrAlreadyTerminal):
+		writeError(w, http.StatusConflict, codeAlreadyTerminal, "generation has already finished")
+		return
+	case err != nil:
+		internalError(w, r, h.log, err)
+		return
+	}
+
+	status := http.StatusOK
+	if result == store.CancelRequested {
+		status = http.StatusAccepted
+		// The fast path. If it fails (or no worker is subscribed right now),
+		// cancel_requested is already committed, and the worker's heartbeat
+		// stops the job within LeaseTTL/3. So log it and still answer 202.
+		if h.cancels != nil {
+			if err := h.cancels.PublishCancel(r.Context(), id); err != nil {
+				h.log.WarnContext(r.Context(), "publish cancel; the heartbeat will catch it", "generation_id", id, "err", err)
+			}
+		}
+	}
+
+	g, err := h.store.GetGeneration(r.Context(), tenant.ID, id)
+	if err != nil {
+		internalError(w, r, h.log, err)
+		return
+	}
+	writeJSON(w, status, toGenerationResponse(g))
 }

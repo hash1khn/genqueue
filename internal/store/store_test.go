@@ -24,7 +24,12 @@ func newTestStore(t *testing.T) (*Store, Tenant) {
 	t.Helper()
 	url := os.Getenv("TEST_DATABASE_URL")
 	if url == "" {
-		t.Skip("TEST_DATABASE_URL not set; run integration tests with `make test`")
+		// Same rule as testutil (which this package can't import: it imports store).
+		const msg = "TEST_DATABASE_URL not set; run integration tests with `make test`"
+		if os.Getenv("CI") != "" {
+			t.Fatal(msg)
+		}
+		t.Skip(msg)
 	}
 	// Tests delete rows. Refuse anything that isn't clearly a test database.
 	if !strings.Contains(url, "_test") {

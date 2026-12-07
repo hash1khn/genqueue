@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -20,8 +21,9 @@ import (
 // fakeStore is an in-memory GenerationStore. It lets the handler tests run in
 // milliseconds without Postgres. The real SQL is tested in the store package.
 type fakeStore struct {
-	mu   sync.Mutex
-	byID map[string]store.Generation
+	mu        sync.Mutex
+	byID      map[string]store.Generation
+	published []string // job IDs sent to PublishCancel
 }
 
 func newFakeStore() *fakeStore {
@@ -64,6 +66,43 @@ func (f *fakeStore) GetGeneration(_ context.Context, tenantID, id string) (store
 	return g, nil
 }
 
+// Cancel applies the cancel rules on status alone (the fake has no leases;
+// the dead-worker case is tested against Postgres in the store package).
+func (f *fakeStore) Cancel(_ context.Context, tenantID, id string, _ time.Duration) (store.CancelResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	g, ok := f.byID[id]
+	if !ok || g.TenantID != tenantID {
+		return 0, store.ErrNotFound
+	}
+	switch g.Status {
+	case store.StatusQueued, store.StatusRetryScheduled:
+		g.Status = store.StatusCancelled
+		f.byID[id] = g
+		return store.CancelledNow, nil
+	case store.StatusRunning:
+		return store.CancelRequested, nil
+	default:
+		return 0, store.ErrAlreadyTerminal
+	}
+}
+
+// PublishCancel makes the fake the router's CancelPublisher too.
+func (f *fakeStore) PublishCancel(_ context.Context, id string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.published = append(f.published, id)
+	return nil
+}
+
+func (f *fakeStore) setStatus(id, status string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	g := f.byID[id]
+	g.Status = status
+	f.byID[id] = g
+}
+
 // testServer builds the real router with the fake store and two known keys.
 func testServer(t *testing.T) (http.Handler, *fakeStore) {
 	t.Helper()
@@ -82,6 +121,7 @@ func testServer(t *testing.T) (http.Handler, *fakeStore) {
 		Logger:      slog.New(slog.DiscardHandler),
 		Auth:        auth.New(lookup, 0),
 		Generations: fs,
+		Cancels:     fs,
 	})
 	return router, fs
 }

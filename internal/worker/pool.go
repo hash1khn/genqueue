@@ -40,10 +40,57 @@ type Pool struct {
 	prov provider.Provider
 	out  Uploader
 	log  *slog.Logger
+
+	// watches holds the cancel function of every job this process is handling,
+	// by job ID, so a gen:cancel message can stop it. Usually one per ID; a
+	// duplicate message can briefly add a second, hence the inner set.
+	mu      sync.Mutex
+	watches map[string]map[*watch]struct{}
 }
 
+type watch struct{ cancel context.CancelCauseFunc }
+
 func New(cfg Config, db *store.Store, q *queue.Queue, prov provider.Provider, out Uploader, log *slog.Logger) *Pool {
-	return &Pool{cfg: cfg, db: db, q: q, prov: prov, out: out, log: log.With("worker_id", cfg.ID)}
+	return &Pool{
+		cfg: cfg, db: db, q: q, prov: prov, out: out, log: log.With("worker_id", cfg.ID),
+		watches: map[string]map[*watch]struct{}{},
+	}
+}
+
+// watchCancel registers cancel to be called if a gen:cancel message names id.
+// Call the returned function when the job is done.
+func (p *Pool) watchCancel(id string, cancel context.CancelCauseFunc) (unwatch func()) {
+	w := &watch{cancel: cancel}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.watches[id] == nil {
+		p.watches[id] = map[*watch]struct{}{}
+	}
+	p.watches[id][w] = struct{}{}
+	return func() {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		delete(p.watches[id], w)
+		if len(p.watches[id]) == 0 {
+			delete(p.watches, id)
+		}
+	}
+}
+
+// cancelLoop stops jobs named on gen:cancel. Most IDs belong to jobs running
+// on other workers; those aren't in watches and are ignored.
+func (p *Pool) cancelLoop(ids <-chan string) {
+	for id := range ids {
+		p.mu.Lock()
+		for w := range p.watches[id] {
+			w.cancel(errCancelRequested)
+		}
+		found := len(p.watches[id]) > 0
+		p.mu.Unlock()
+		if found {
+			p.log.Info("cancel signal received", "generation_id", id)
+		}
+	}
 }
 
 // Run processes jobs until ctx is cancelled, then shuts down gracefully: it
@@ -54,6 +101,14 @@ func (p *Pool) Run(ctx context.Context) error {
 	// fetching immediately without killing jobs that are about to finish.
 	jobCtx, cancelJobs := context.WithCancel(context.WithoutCancel(ctx))
 	defer cancelJobs()
+
+	// Subscribe before taking any job, and keep listening (on jobCtx) through
+	// the shutdown grace period: a job being drained can still be cancelled.
+	cancels, err := p.q.SubscribeCancels(jobCtx)
+	if err != nil {
+		return err
+	}
+	go p.cancelLoop(cancels)
 
 	// Unbuffered: a producer can only hand over a message when a job goroutine
 	// is free, so this process never sits on messages it can't start yet.

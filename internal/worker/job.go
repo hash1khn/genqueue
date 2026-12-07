@@ -34,6 +34,15 @@ func (p *Pool) handle(ctx context.Context, m queue.Message) {
 		return
 	}
 
+	// The job's context exists, and is watched for gen:cancel, before the
+	// claim. Registering after the claim would leave a gap: a DELETE landing
+	// between our claim's commit and the registration would publish a signal
+	// nobody is listening for, and only the heartbeat would catch it.
+	// jobCtx is cancelled by that signal or by the heartbeat, with a cause.
+	jobCtx, cancelJob := context.WithCancelCause(ctx)
+	defer cancelJob(nil)
+	defer p.watchCancel(m.GenerationID, cancelJob)()
+
 	action, job, err := p.db.Claim(ctx, m.GenerationID, p.cfg.ID, p.cfg.LeaseTTL)
 	if err != nil {
 		// Not acked: the message stays pending and XAUTOCLAIM retries it later.
@@ -43,7 +52,7 @@ func (p *Pool) handle(ctx context.Context, m queue.Message) {
 
 	switch action {
 	case store.ClaimRun:
-		p.run(ctx, log, m, job)
+		p.run(ctx, jobCtx, cancelJob, log, m, job)
 	case store.ClaimBusy:
 		// Another worker holds a live lease. Leave the message pending: XACK is
 		// per group, so the lease holder acks it when it finishes.
@@ -61,8 +70,9 @@ func (p *Pool) handle(ctx context.Context, m queue.Message) {
 	}
 }
 
-// run executes a claimed job and records its outcome.
-func (p *Pool) run(ctx context.Context, log *slog.Logger, m queue.Message, job store.ClaimedJob) {
+// run executes a claimed job and records its outcome. jobCtx is the job's own
+// context (see handle); ctx outlives it and is used to record the outcome.
+func (p *Pool) run(ctx, jobCtx context.Context, cancelJob context.CancelCauseFunc, log *slog.Logger, m queue.Message, job store.ClaimedJob) {
 	log = log.With("attempt", job.Attempt, "model", job.Model)
 	log.Info("job started")
 
@@ -71,10 +81,7 @@ func (p *Pool) run(ctx context.Context, log *slog.Logger, m queue.Message, job s
 		timeout = model.Timeout
 	}
 
-	// Two layers of context: jobCtx is cancelled by the heartbeat (with a cause),
-	// runCtx adds the model's timeout on top.
-	jobCtx, cancelJob := context.WithCancelCause(ctx)
-	defer cancelJob(nil)
+	// runCtx adds the model's timeout on top of jobCtx.
 	hbDone := make(chan struct{})
 	go func() {
 		defer close(hbDone)
