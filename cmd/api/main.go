@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/hash1khn/genqueue/internal/admission"
 	"github.com/hash1khn/genqueue/internal/api"
 	"github.com/hash1khn/genqueue/internal/auth"
 	"github.com/hash1khn/genqueue/internal/bootstrap"
@@ -67,6 +68,8 @@ func run() error {
 			OutputURLTTL: cfg.OutputURLTTL,
 			Cancels:      queue.New(rdb), // DELETE signals running workers through gen:cancel
 			RateLimiter:  ratelimit.New(rdb),
+			Admission:    admission.New(rdb),
+			MaxBacklog:   map[string]int64{"high": cfg.QueueMaxBacklogHigh, "low": cfg.QueueMaxBacklogLow},
 			LeaseTTL:     cfg.LeaseTTL,
 		}),
 		ReadHeaderTimeout: 5 * time.Second, // stops clients that open connections and send headers slowly

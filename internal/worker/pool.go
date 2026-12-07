@@ -31,6 +31,13 @@ type Uploader interface {
 	Put(ctx context.Context, key, contentType string, body io.Reader) error
 }
 
+// Admission is the admission state a worker keeps up to date.
+// *admission.Admission implements it.
+type Admission interface {
+	Release(ctx context.Context, tenantID string) error    // a job finished for good: free the tenant's slot
+	RecordFinished(ctx context.Context, lane string) error // a message left the lane: feeds Retry-After
+}
+
 // Pool is one worker process: two producers (the fetch loop and the autoclaim
 // loop) feeding Concurrency job goroutines through one channel.
 type Pool struct {
@@ -39,6 +46,7 @@ type Pool struct {
 	q    *queue.Queue
 	prov provider.Provider
 	out  Uploader
+	adm  Admission // nil: nothing to update
 	log  *slog.Logger
 
 	// watches holds the cancel function of every job this process is handling,
@@ -50,9 +58,9 @@ type Pool struct {
 
 type watch struct{ cancel context.CancelCauseFunc }
 
-func New(cfg Config, db *store.Store, q *queue.Queue, prov provider.Provider, out Uploader, log *slog.Logger) *Pool {
+func New(cfg Config, db *store.Store, q *queue.Queue, prov provider.Provider, out Uploader, adm Admission, log *slog.Logger) *Pool {
 	return &Pool{
-		cfg: cfg, db: db, q: q, prov: prov, out: out, log: log.With("worker_id", cfg.ID),
+		cfg: cfg, db: db, q: q, prov: prov, out: out, adm: adm, log: log.With("worker_id", cfg.ID),
 		watches: map[string]map[*watch]struct{}{},
 	}
 }

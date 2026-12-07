@@ -64,9 +64,34 @@ func (p *Pool) handle(ctx context.Context, m queue.Message) {
 		log.Warn("dead worker's job has no attempts left: failed")
 		p.deadLetter(ctx, log, m.GenerationID, "lease_lost", "attempts exhausted (lease lost)")
 		p.ack(ctx, log, m)
+		p.release(ctx, log, job.TenantID)
 	case store.ClaimCancelled:
 		log.Info("dead worker's job was cancel-requested: cancelled")
 		p.ack(ctx, log, m)
+		p.release(ctx, log, job.TenantID)
+	}
+}
+
+// release frees the tenant's in-flight slot. Call it only from the code that
+// moved the job to succeeded, failed or cancelled: that transition happens
+// once (it's fenced, or under FOR UPDATE), so the slot is released once.
+// If it fails (or we crash first) the counter stays one too high until the
+// reconciler's next resync.
+func (p *Pool) release(ctx context.Context, log *slog.Logger, tenantID string) {
+	if p.adm == nil {
+		return
+	}
+	if err := p.adm.Release(ctx, tenantID); err != nil {
+		log.Warn("release in-flight slot; the reconciler will resync it", "err", err)
+	}
+}
+
+func (p *Pool) recordFinished(ctx context.Context, log *slog.Logger, lane string) {
+	if p.adm == nil {
+		return
+	}
+	if err := p.adm.RecordFinished(ctx, lane); err != nil {
+		log.Debug("record throughput", "err", err) // only feeds an estimate
 	}
 }
 
@@ -164,6 +189,10 @@ func (p *Pool) run(ctx, jobCtx context.Context, cancelJob context.CancelCauseFun
 		p.deadLetter(ctx, log, job.ID, o.Outcome, o.Error)
 	}
 	p.ack(ctx, log, m)
+	p.recordFinished(ctx, log, job.Lane)
+	if o.Status != store.StatusRetryScheduled { // a job waiting for its retry is still in flight
+		p.release(ctx, log, job.TenantID)
+	}
 
 	attrs := []any{"status", o.Status, "gpu_ms", o.GPUMs}
 	if o.Error != "" {

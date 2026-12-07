@@ -18,6 +18,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 
+	"github.com/hash1khn/genqueue/internal/admission"
 	"github.com/hash1khn/genqueue/internal/models"
 	"github.com/hash1khn/genqueue/internal/ratelimit"
 	"github.com/hash1khn/genqueue/internal/store"
@@ -43,6 +44,14 @@ type GenerationStore interface {
 	CreateGeneration(ctx context.Context, n store.NewGeneration) (store.Generation, bool, error)
 	GetGeneration(ctx context.Context, tenantID, id string) (store.Generation, error)
 	Cancel(ctx context.Context, tenantID, id string, leaseTTL time.Duration) (store.CancelResult, error)
+	CountInFlight(ctx context.Context, tenantID string) (int, error)
+}
+
+// Admitter makes admission decisions. *admission.Admission implements it.
+type Admitter interface {
+	CheckBacklog(ctx context.Context, lane string, maxDepth int64) (admission.Backlog, error)
+	Acquire(ctx context.Context, tenantID string, maxInFlight int) (bool, error)
+	Release(ctx context.Context, tenantID string) error
 }
 
 // OutputSigner turns a stored output's key into a temporary download URL.
@@ -70,6 +79,9 @@ type generations struct {
 	limiter  RateLimiter     // nil: no rate limit
 	leaseTTL time.Duration
 	log      *slog.Logger
+
+	admission  Admitter         // nil: no admission control
+	maxBacklog map[string]int64 // lane → queue depth at which it's full; a lane missing here is unlimited
 }
 
 // --- request -----------------------------------------------------------------
@@ -284,7 +296,17 @@ func (h *generations) create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// M3: admission control goes here, before any write.
+	lane := laneFor(tenant.Tier)
+	ok, holdsSlot := h.admit(w, r, tenant, lane)
+	if !ok {
+		return
+	}
+	// From here on, every way out that doesn't create a job gives the slot back.
+	giveBack := func() {
+		if holdsSlot {
+			h.release(r, tenant.ID)
+		}
+	}
 
 	g, created, err := h.store.CreateGeneration(r.Context(), store.NewGeneration{
 		TenantID:       tenant.ID,
@@ -293,13 +315,15 @@ func (h *generations) create(w http.ResponseWriter, r *http.Request) {
 		Model:          req.Model,
 		Prompt:         req.Prompt,
 		Params:         paramsJSON,
-		Lane:           laneFor(tenant.Tier),
+		Lane:           lane,
 	})
 	if err != nil {
+		giveBack()
 		internalError(w, r, h.log, err)
 		return
 	}
-	if !created { // lost a race with a concurrent identical request
+	if !created { // lost a race with a concurrent identical request: the winner holds a slot
+		giveBack()
 		h.replay(w, g, reqHash)
 		return
 	}
@@ -330,6 +354,70 @@ func (h *generations) allow(w http.ResponseWriter, r *http.Request, tenant store
 		return false
 	}
 	return true
+}
+
+// admit is admission control (ADR-0005). It writes the 429 itself and reports
+// whether the request may continue, and whether it took an in-flight slot in
+// Redis (which the caller must give back if no job ends up created).
+//
+//  1. Queue depth: if the lane's stream already holds maxBacklog messages,
+//     429 queue_full, with Retry-After from the lane's recent throughput.
+//     Checked first because it changes nothing.
+//  2. Tenant concurrency: take one of the tenant's max_in_flight slots, or
+//     429 tenant_concurrency.
+//
+// With Redis down, the depth check is skipped: the per-tenant limits still
+// bound how much can pile up in the outbox. The tenant limit falls back to a
+// Postgres count. That isn't atomic (two requests can both see a free slot),
+// but it keeps the limit roughly in force until Redis is back.
+func (h *generations) admit(w http.ResponseWriter, r *http.Request, tenant store.Tenant, lane string) (ok, holdsSlot bool) {
+	if h.admission == nil {
+		return true, false
+	}
+	ctx := r.Context()
+
+	if maxDepth, limited := h.maxBacklog[lane]; limited {
+		b, err := h.admission.CheckBacklog(ctx, lane, maxDepth)
+		switch {
+		case err != nil:
+			h.log.WarnContext(ctx, "queue depth check unavailable; skipping it", "lane", lane, "err", err)
+		case b.Full:
+			writeRetryLater(w, codeQueueFull, b.RetryAfterS,
+				fmt.Sprintf("the %s queue is full (%d jobs waiting); retry later", lane, b.Depth))
+			return false, false
+		}
+	}
+
+	got, err := h.admission.Acquire(ctx, tenant.ID, tenant.MaxInFlight)
+	if err != nil {
+		h.log.WarnContext(ctx, "in-flight counter unavailable; counting in Postgres", "tenant_id", tenant.ID, "err", err)
+		n, err := h.store.CountInFlight(ctx, tenant.ID)
+		if err != nil {
+			internalError(w, r, h.log, err)
+			return false, false
+		}
+		got, holdsSlot = n < tenant.MaxInFlight, false
+	} else {
+		holdsSlot = got
+	}
+	if !got {
+		writeRetryLater(w, codeTenantConcurrency, admission.TenantRetryAfterS,
+			fmt.Sprintf("%d jobs already in flight, the most this account may have", tenant.MaxInFlight))
+		return false, false
+	}
+	return true, holdsSlot
+}
+
+// release gives back an in-flight slot. It runs even if the client has gone
+// (WithoutCancel): a slot lost to a hung-up client would block the tenant
+// until the next resync.
+func (h *generations) release(r *http.Request, tenantID string) {
+	if h.admission == nil {
+		return
+	}
+	if err := h.admission.Release(context.WithoutCancel(r.Context()), tenantID); err != nil {
+		h.log.WarnContext(r.Context(), "release in-flight slot; the reconciler will resync it", "tenant_id", tenantID, "err", err)
+	}
 }
 
 // replay answers a request whose idempotency key was already used: the
@@ -406,7 +494,10 @@ func (h *generations) cancel(w http.ResponseWriter, r *http.Request) {
 	}
 
 	status := http.StatusOK
-	if result == store.CancelRequested {
+	if result == store.CancelledNow {
+		h.release(r, tenant.ID) // the job is finished: its slot is free
+	}
+	if result == store.CancelRequested { // the worker releases the slot when it stops
 		status = http.StatusAccepted
 		// The fast path. If it fails (or no worker is subscribed right now),
 		// cancel_requested is already committed, and the worker's heartbeat

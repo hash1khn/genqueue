@@ -20,11 +20,13 @@ type Deps struct {
 	Checks       map[string]Check // dependency name → readiness check, for /readyz
 	Auth         *auth.Authenticator
 	Generations  GenerationStore
-	Outputs      OutputSigner    // optional; without it output_url stays null
-	OutputURLTTL time.Duration   // how long a presigned output link works
-	Cancels      CancelPublisher // optional; without it running jobs stop at their next heartbeat
-	RateLimiter  RateLimiter     // optional; without it submissions aren't rate limited
-	LeaseTTL     time.Duration   // the workers' lease length, to estimate a dead worker's GPU time on cancel
+	Outputs      OutputSigner     // optional; without it output_url stays null
+	OutputURLTTL time.Duration    // how long a presigned output link works
+	Cancels      CancelPublisher  // optional; without it running jobs stop at their next heartbeat
+	RateLimiter  RateLimiter      // optional; without it submissions aren't rate limited
+	Admission    Admitter         // optional; without it there's no admission control
+	MaxBacklog   map[string]int64 // lane → queue depth at which new jobs get 429 queue_full
+	LeaseTTL     time.Duration    // the workers' lease length, to estimate a dead worker's GPU time on cancel
 }
 
 // NewRouter builds the HTTP handler for the API.
@@ -33,6 +35,7 @@ func NewRouter(d Deps) http.Handler {
 	g := &generations{
 		store: d.Generations, outputs: d.Outputs, urlTTL: d.OutputURLTTL,
 		cancels: d.Cancels, limiter: d.RateLimiter, leaseTTL: d.LeaseTTL, log: d.Logger,
+		admission: d.Admission, maxBacklog: d.MaxBacklog,
 	}
 
 	r := chi.NewRouter()

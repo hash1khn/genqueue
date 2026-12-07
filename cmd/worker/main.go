@@ -11,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/hash1khn/genqueue/internal/admission"
 	"github.com/hash1khn/genqueue/internal/bootstrap"
 	"github.com/hash1khn/genqueue/internal/provider"
 	"github.com/hash1khn/genqueue/internal/queue"
@@ -69,7 +70,8 @@ func run() error {
 		AutoclaimInterval: cfg.AutoclaimInterval,
 		AutoclaimMinIdle:  cfg.AutoclaimMinIdle,
 		ShutdownGrace:     cfg.ShutdownGrace,
-	}, deps.DB, q, provider.NewMock(cfg.MockLatencyScale, cfg.MockFailureScale), outputs, deps.Log)
+	}, deps.DB, q, provider.NewMock(cfg.MockLatencyScale, cfg.MockFailureScale), outputs,
+		admission.New(deps.Redis), deps.Log)
 
 	return pool.Run(ctx)
 }

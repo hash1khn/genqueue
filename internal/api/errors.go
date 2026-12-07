@@ -16,6 +16,8 @@ const (
 	codeIdempotencyKeyReused = "idempotency_key_reused"
 	codeAlreadyTerminal      = "already_terminal"
 	codeRateLimited          = "rate_limited"
+	codeTenantConcurrency    = "tenant_concurrency"
+	codeQueueFull            = "queue_full"
 	codeInternal             = "internal_error"
 )
 

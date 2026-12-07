@@ -24,6 +24,9 @@ type fakeStore struct {
 	mu        sync.Mutex
 	byID      map[string]store.Generation
 	published []string // job IDs sent to PublishCancel
+
+	createErr error // CreateGeneration fails with this
+	loseRace  bool  // CreateGeneration acts as if a concurrent identical request inserted first
 }
 
 func newFakeStore() *fakeStore {
@@ -47,13 +50,28 @@ func (f *fakeStore) CreateGeneration(ctx context.Context, n store.NewGeneration)
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.createErr != nil {
+		return store.Generation{}, false, f.createErr
+	}
 	g := store.Generation{
 		ID: uuid.NewString(), TenantID: n.TenantID, IdempotencyKey: n.IdempotencyKey,
 		RequestHash: n.RequestHash, Model: n.Model, Prompt: n.Prompt, Params: n.Params,
 		Lane: n.Lane, Status: "queued", MaxAttempts: 4,
 	}
 	f.byID[g.ID] = g
-	return g, true, nil
+	return g, !f.loseRace, nil
+}
+
+func (f *fakeStore) CountInFlight(_ context.Context, tenantID string) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for _, g := range f.byID {
+		if g.TenantID == tenantID && (g.Status == store.StatusQueued || g.Status == store.StatusRetryScheduled || g.Status == store.StatusRunning) {
+			n++
+		}
+	}
+	return n, nil
 }
 
 func (f *fakeStore) GetGeneration(_ context.Context, tenantID, id string) (store.Generation, error) {
@@ -108,8 +126,8 @@ func (f *fakeStore) setStatus(id, status string) {
 func testServer(t *testing.T, opts ...func(*Deps)) (http.Handler, *fakeStore) {
 	t.Helper()
 	tenants := map[string]store.Tenant{
-		string(auth.HashKey("pro-key")):  {ID: "tenant-pro", Tier: store.TierPro},
-		string(auth.HashKey("free-key")): {ID: "tenant-free", Tier: store.TierFree},
+		string(auth.HashKey("pro-key")):  {ID: "tenant-pro", Tier: store.TierPro, RateLimitPerMin: 600, MaxInFlight: 3},
+		string(auth.HashKey("free-key")): {ID: "tenant-free", Tier: store.TierFree, RateLimitPerMin: 60, MaxInFlight: 2},
 	}
 	lookup := func(_ context.Context, keyHash []byte) (store.Tenant, error) {
 		if tenant, ok := tenants[string(keyHash)]; ok {

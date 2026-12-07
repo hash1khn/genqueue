@@ -173,7 +173,7 @@ CREATE INDEX ON outbox (generation_id);              -- reconciler's "has no out
 | `gen:cancel` | Pub/Sub channel | Cancel signals to whichever worker holds the job (fast path; the heartbeat is the fallback) |
 | `rl:{tenant_id}` | Hash | Token bucket state (updated atomically via Lua) |
 | `inflight:{tenant_id}` | String counter | Queued + retry_scheduled + running jobs per tenant. A fast approximation: Postgres is authoritative and the reconciler resyncs it |
-| `tput:{lane}` | String | EWMA jobs/sec, written by workers, used for `Retry-After` |
+| `tput:{lane}:{unix_second}` | String counter | Messages workers finished on the lane in that second (expires after 60s). The last 30 complete seconds, averaged, are the lane's throughput for `queue_full`'s `Retry-After` |
 
 ---
 
@@ -207,12 +207,14 @@ stateDiagram-v2
    - Found with the same hash → `200` with the existing job (no new work).
    - Found with a different hash → `409 idempotency_key_reused`.
 5. **Rate limit:** token bucket per tenant → `429 rate_limited` with `Retry-After` (the wait for the next token, rounded up to whole seconds). The bucket refills at `rate_limit_per_min / 60` tokens a second and holds up to ten seconds' worth (at least 1), so a quiet tenant can send a short burst but not a whole minute's quota at once. It is one Lua script (`internal/ratelimit/token_bucket.lua`) reading Redis's own `TIME`: the read, the refill and the spend are atomic, so concurrent requests can't both spend the last token (`TestConcurrentRequestsCannotOverspend`). It runs after the idempotency check, so replays are free. If Redis is unreachable the API **fails open** and lets the request through: the limit protects capacity, not correctness, and the outbox already lets the API accept jobs while Redis is down.
-6. **Admission control** (→ ADR-0005), side-effect-free check first:
-   - Lane backlog (`XLEN gen:q:{lane}`) ≥ `QUEUE_MAX_BACKLOG_{LANE}` (env, per lane) → `429 queue_full` with `Retry-After = ceil(backlog / tput:{lane})`, clamped to 1–120s. If `tput:{lane}` is missing or 0 (cold start, no workers running), use 120s.
-   - **Tenant concurrency, atomically:** one Lua script does "if `inflight:{tenant}` ≥ `max_in_flight` then reject, else `INCR`" → `429 tenant_concurrency`. A separate `GET` then `INCR` would let concurrent requests from one tenant all pass the check.
+6. **Admission control** (→ ADR-0005, `internal/admission`), side-effect-free check first:
+   - Lane backlog (`XLEN gen:q:{lane}`) ≥ `QUEUE_MAX_BACKLOG_{LANE}` (env, per lane; defaults 2000 high, 1000 low) → `429 queue_full` with `Retry-After = ceil(backlog / throughput)`, clamped to 1–120s. Throughput is the lane's finished messages per second over the last 30 complete seconds (`tput:{lane}:{second}`, counted by workers on every acked outcome). If it is 0 (cold start, no workers running), use 120s.
+   - **Tenant concurrency, atomically:** one Lua script does "if `inflight:{tenant}` ≥ `max_in_flight` then reject, else `INCR`" → `429 tenant_concurrency` with `Retry-After: 5`. A separate `GET` then `INCR` would let concurrent requests from one tenant all pass the check (`TestConcurrentAcquireCannotOvershoot`: 50 at once against a limit of 5 admitted 21–36 that way).
+   - **Releasing the slot:** exactly once per admitted job, by whoever makes its one transition to `succeeded`, `failed` or `cancelled`: the worker after its fenced `Finish` (not for `retry_scheduled`: a job waiting for a retry still holds its slot), the worker on `ClaimFailed`/`ClaimCancelled`, the API on a `200` cancel, the reconciler for abandoned jobs. The release never takes the counter below 0.
+   - **Redis down:** the backlog check is skipped (the per-tenant limits still bound what piles up in the outbox), and the tenant limit is counted in Postgres instead (`CountInFlight`), which isn't atomic but keeps the limit roughly in force.
 7. **One transaction:** `INSERT generations` + `INSERT outbox` (with the request's `traceparent`).
-   - Unique violation on the idempotency key (two concurrent identical requests): this request lost the race. `DECR inflight:{tenant}`, re-read, and return the winner (`200` if the hash matches, `409` if not).
-   - Any other failure: `DECR inflight:{tenant}` and return `5xx`.
+   - Unique violation on the idempotency key (two concurrent identical requests): this request lost the race. Release its slot (the winner's job holds one), re-read, and return the winner (`200` if the hash matches, `409` if not).
+   - Any other failure: release the slot and return `5xx`. Releases use a context detached from the request, so a client hanging up can't leak a slot.
 8. Return `202`.
 
 **Why the outbox (→ ADR-0002):** writing to Postgres and then `XADD`ing is a dual write. If the process dies between the two, the job sits in `queued` forever. With the outbox, the job and its "please publish me" row commit together.

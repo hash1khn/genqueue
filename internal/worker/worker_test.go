@@ -19,6 +19,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
 
+	"github.com/hash1khn/genqueue/internal/admission"
 	"github.com/hash1khn/genqueue/internal/outbox"
 	"github.com/hash1khn/genqueue/internal/provider"
 	"github.com/hash1khn/genqueue/internal/queue"
@@ -96,6 +97,7 @@ type env struct {
 	db  *pgxpool.Pool
 	rdb *redis.Client
 	q   *queue.Queue
+	adm *admission.Admission
 	tn  store.Tenant
 	log *slog.Logger
 }
@@ -110,7 +112,19 @@ func newEnv(t *testing.T) *env {
 	}
 	// Logs go to the test's output: shown with -v or when the test fails.
 	log := slog.New(slog.NewTextHandler(t.Output(), &slog.HandlerOptions{Level: slog.LevelInfo}))
-	return &env{s: s, db: db, rdb: rdb, q: q, tn: testutil.Tenant(t, db, "pro"), log: log}
+	tn := testutil.Tenant(t, db, "pro")
+	t.Cleanup(func() { rdb.Del(context.Background(), admission.InFlightKey(tn.ID)) })
+	return &env{s: s, db: db, rdb: rdb, q: q, adm: admission.New(rdb), tn: tn, log: log}
+}
+
+// inflight is the tenant's in-flight counter in Redis.
+func (e *env) inflight(t *testing.T) int {
+	t.Helper()
+	n, err := e.rdb.Get(context.Background(), admission.InFlightKey(e.tn.ID)).Int()
+	if err != nil && err != redis.Nil {
+		t.Fatal(err)
+	}
+	return n
 }
 
 // fastConfig is the real config with every timing divided by ~100.
@@ -126,10 +140,14 @@ func fastConfig(id string) Config {
 	}
 }
 
-// submit creates a job the way the API does and publishes it the way the relay does.
+// submit creates a job the way the API does (taking an in-flight slot) and
+// publishes it the way the relay does.
 func (e *env) submit(t *testing.T, model, key string) string {
 	t.Helper()
 	ctx := context.Background()
+	if ok, err := e.adm.Acquire(ctx, e.tn.ID, 1000); err != nil || !ok {
+		t.Fatalf("acquire slot: (%v, %v)", ok, err)
+	}
 	g, _, err := e.s.CreateGeneration(ctx, store.NewGeneration{
 		TenantID: e.tn.ID, IdempotencyKey: key, RequestHash: []byte(key),
 		Model: model, Prompt: "a lighthouse at dusk", Params: []byte(`{"width":64,"height":64}`), Lane: "high",
@@ -150,7 +168,7 @@ func (e *env) startPool(t *testing.T, cfg Config, p provider.Provider, up Upload
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		New(cfg, e.s, e.q, p, up, e.log).Run(ctx) //nolint:errcheck
+		New(cfg, e.s, e.q, p, up, e.adm, e.log).Run(ctx) //nolint:errcheck
 	}()
 	t.Cleanup(func() { cancel(); <-done }) // runs before the tenant cleanup (LIFO)
 }

@@ -86,9 +86,12 @@ func decideClaim(r claimRow) (action ClaimAction, closeLost bool) {
 	}
 }
 
-// ClaimedJob is what a worker needs to run a job it just claimed.
+// ClaimedJob is what a worker needs to run a job it just claimed. ID and
+// TenantID are also set for ClaimFailed and ClaimCancelled, so the worker can
+// release the tenant's in-flight slot.
 type ClaimedJob struct {
 	ID          string
+	TenantID    string
 	Attempt     int // 1-based number of this attempt
 	MaxAttempts int
 	Model       string
@@ -113,12 +116,15 @@ func (s *Store) Claim(ctx context.Context, id, workerID string, leaseTTL time.Du
 	// taken over by XAUTOCLAIM) queue up here, one at a time. The second sees
 	// the first one's committed claim and gets ClaimBusy.
 	// Expiry is computed by Postgres (now()), so worker clocks don't matter.
-	var r claimRow
+	var (
+		r   claimRow
+		job = ClaimedJob{ID: id}
+	)
 	err = tx.QueryRow(ctx, `
-		SELECT status, attempts, max_attempts, cancel_requested,
+		SELECT tenant_id, status, attempts, max_attempts, cancel_requested,
 		       COALESCE(lease_expires_at < now(), false)
 		  FROM generations WHERE id = $1 FOR UPDATE`, id,
-	).Scan(&r.Status, &r.Attempts, &r.MaxAttempts, &r.CancelRequested, &r.LeaseExpired)
+	).Scan(&job.TenantID, &r.Status, &r.Attempts, &r.MaxAttempts, &r.CancelRequested, &r.LeaseExpired)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ClaimStale, ClaimedJob{}, nil // a message for a job that doesn't exist
 	}
@@ -133,10 +139,8 @@ func (s *Store) Claim(ctx context.Context, id, workerID string, leaseTTL time.Du
 		}
 	}
 
-	var job ClaimedJob
 	switch action {
 	case ClaimRun:
-		job.ID = id
 		err = tx.QueryRow(ctx, `
 			UPDATE generations
 			   SET status = 'running', attempts = attempts + 1, lease_owner = $2,
