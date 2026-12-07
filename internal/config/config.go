@@ -30,6 +30,8 @@ type Config struct {
 	// and new jobs for it get 429 queue_full (ADR-0005).
 	QueueMaxBacklogHigh int64 `env:"QUEUE_MAX_BACKLOG_HIGH" envDefault:"2000"`
 	QueueMaxBacklogLow  int64 `env:"QUEUE_MAX_BACKLOG_LOW"  envDefault:"1000"`
+	// AdminAPIKey guards /admin (DLQ replay). Empty: the /admin routes are off.
+	AdminAPIKey string `env:"ADMIN_API_KEY"`
 
 	// Worker
 	WorkerID          string        `env:"WORKER_ID"` // empty: a random one is generated

@@ -105,6 +105,17 @@ func (a *Admission) Release(ctx context.Context, tenantID string) error {
 	return nil
 }
 
+// Readmit takes a slot without checking the limit, for a job that was admitted
+// once already and is being replayed from the DLQ. Refusing it would leave the
+// job queued in Postgres but uncounted; going over the limit for a while is
+// the smaller problem, and it corrects itself as jobs finish.
+func (a *Admission) Readmit(ctx context.Context, tenantID string) error {
+	if err := a.rdb.Incr(ctx, InFlightKey(tenantID)).Err(); err != nil {
+		return fmt.Errorf("readmit: %w", err)
+	}
+	return nil
+}
+
 // Drift is a counter Resync found wrong.
 type Drift struct {
 	TenantID string

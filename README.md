@@ -110,6 +110,7 @@ curl -N localhost:8080/v1/generations/0193a7c2-.../events -H "Authorization: Bea
 | `GET` | `/v1/generations/{id}` | Job status, presigned output URL, attempts, cost |
 | `GET` | `/v1/generations/{id}/events` | Live status via SSE _(M4)_ |
 | `DELETE` | `/v1/generations/{id}` | Cancel: `200` if nothing was running it, `202` if its worker has been told to stop |
+| `POST` | `/admin/dlq/replay?limit=N` | Re-enqueue dead-lettered jobs (admin key; off when `ADMIN_API_KEY` is unset) |
 | `GET` | `/healthz`, `/readyz` | Liveness, and readiness (Postgres + Redis) |
 | `GET` | `/metrics` | Prometheus metrics _(M4)_ |
 
@@ -132,6 +133,7 @@ Integration tests run against real Postgres and Redis (they're skipped by a plai
 - Transient errors retry through the outbox; permanent errors go straight to the DLQ.
 - 50 concurrent requests against a rate-limit bucket of 10 let exactly 10 through (the token bucket is one atomic Lua script); 50 concurrent submissions from a tenant with `max_in_flight` 5 admit exactly 5.
 - Every way a job ends (succeeded, failed, cancelled while running, cancelled on a dead worker, retried and then finished) frees the tenant's in-flight slot exactly once.
+- Two admins replaying the DLQ at once: each failed job is re-enqueued once, gets one outbox row and is counted in flight once.
 - Cancelling a running job stops it in well under 1s (`gen:cancel` Pub/Sub), and the heartbeat still stops it if that signal is lost. A cancel and a claim racing on the same job never leave a worker running a job marked cancelled.
 
 The worker tests scale timings down ~100× (300ms leases instead of 30s), so the suite runs in seconds.

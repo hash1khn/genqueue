@@ -195,7 +195,8 @@ func (q *Queue) AutoClaim(ctx context.Context, consumer, stream string, minIdle 
 }
 
 // DeadLetter records a permanently failed job on the DLQ stream. Postgres
-// already says "failed"; this stream is for inspection and replay (M3).
+// already says "failed"; this stream is the list for an admin to inspect and
+// replay (package dlq).
 func (q *Queue) DeadLetter(ctx context.Context, generationID, reason, lastError string) error {
 	err := q.rdb.XAdd(ctx, &redis.XAddArgs{
 		Stream: StreamDead,
@@ -210,6 +211,49 @@ func (q *Queue) DeadLetter(ctx context.Context, generationID, reason, lastError 
 		return fmt.Errorf("xadd %s: %w", StreamDead, err)
 	}
 	return nil
+}
+
+// DeadLetterEntry is one entry on the DLQ stream.
+type DeadLetterEntry struct {
+	ID           string // stream entry ID
+	GenerationID string
+	Reason       string
+	LastError    string
+}
+
+// DeadLetters returns up to count DLQ entries, oldest first. It only reads:
+// entries stay until DeleteDeadLetter removes them.
+func (q *Queue) DeadLetters(ctx context.Context, count int64) ([]DeadLetterEntry, error) {
+	msgs, err := q.rdb.XRangeN(ctx, StreamDead, "-", "+", count).Result()
+	if err != nil {
+		return nil, fmt.Errorf("xrange %s: %w", StreamDead, err)
+	}
+	out := make([]DeadLetterEntry, 0, len(msgs))
+	for _, m := range msgs {
+		str := func(k string) string { v, _ := m.Values[k].(string); return v }
+		out = append(out, DeadLetterEntry{
+			ID: m.ID, GenerationID: str("generation_id"), Reason: str("reason"), LastError: str("last_error"),
+		})
+	}
+	return out, nil
+}
+
+// DeleteDeadLetter removes one DLQ entry. Deleting one that's already gone is
+// not an error.
+func (q *Queue) DeleteDeadLetter(ctx context.Context, id string) error {
+	if err := q.rdb.XDel(ctx, StreamDead, id).Err(); err != nil {
+		return fmt.Errorf("xdel %s %s: %w", StreamDead, id, err)
+	}
+	return nil
+}
+
+// DeadLetterCount is the number of entries on the DLQ stream.
+func (q *Queue) DeadLetterCount(ctx context.Context) (int64, error) {
+	n, err := q.rdb.XLen(ctx, StreamDead).Result()
+	if err != nil {
+		return 0, fmt.Errorf("xlen %s: %w", StreamDead, err)
+	}
+	return n, nil
 }
 
 // RunID returns the Redis server's run_id, which changes on every restart.

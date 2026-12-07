@@ -96,6 +96,25 @@ func TestReleaseNeverGoesNegative(t *testing.T) {
 	}
 }
 
+// A replayed job was admitted once already, so it's counted even when the
+// tenant is at its limit.
+func TestReadmitIgnoresTheLimit(t *testing.T) {
+	a, rdb := newAdmission(t)
+	tenant := newTenant(t, rdb)
+	ctx := context.Background()
+	for range 2 {
+		if ok, err := a.Acquire(ctx, tenant, 2); err != nil || !ok {
+			t.Fatalf("acquire = (%v, %v)", ok, err)
+		}
+	}
+	if err := a.Readmit(ctx, tenant); err != nil {
+		t.Fatal(err)
+	}
+	if n := inflight(t, rdb, tenant); n != 3 {
+		t.Errorf("counter = %d, want 3", n)
+	}
+}
+
 // Why "check and take" is one script: 50 submissions at the same moment from a
 // tenant with max_in_flight 5 must admit exactly 5.
 func TestConcurrentAcquireCannotOvershoot(t *testing.T) {

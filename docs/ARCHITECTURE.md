@@ -66,6 +66,7 @@ genqueue/
 │   ├── config/       # env config
 │   ├── store/        # Postgres repository (pgx, optionally sqlc)
 │   ├── queue/        # Redis Streams: publish, consume, ack, autoclaim, DLQ
+│   ├── dlq/          # admin DLQ replay
 │   ├── outbox/       # relay loop + reconciler
 │   ├── worker/       # pool, lease heartbeat, retry policy
 │   ├── provider/     # Provider interface, mock GPU, Replicate adapter
@@ -461,11 +462,15 @@ Details in §4.4. `GET /v1/generations/{id}/events`: see §4.5.
 
 `GET /healthz` (process alive), `GET /readyz` (Postgres and Redis reachable), `GET /metrics`.
 
-`POST /admin/dlq/replay?limit=N` (admin key) re-enqueues DLQ entries. For each one, in a single transaction:
-- `UPDATE generations SET status='queued', attempts=0, cancel_requested=false, queued_at=now(), finished_at=NULL WHERE id=$1 AND status='failed'`
+`POST /admin/dlq/replay?limit=N` (`Authorization: Bearer <ADMIN_API_KEY>`; default 100, at most 1000) re-enqueues DLQ entries, oldest first. Without `ADMIN_API_KEY` the `/admin` routes don't exist (404). For each entry (package `dlq`), in a single transaction:
+- `UPDATE generations SET status='queued', max_attempts=attempts+4, cancel_requested=false, queued_at=now(), finished_at=NULL WHERE id=$1 AND status='failed'`
 - insert an outbox row.
 
-After the commit, `INCR inflight:{tenant}` without enforcing `max_in_flight` (the job was admitted once already), then `XDEL` the DLQ entry. `last_error` and old attempt rows are kept for history.
+After the commit, `INCR inflight:{tenant}` without enforcing `max_in_flight` (the job was admitted once already), then `XDEL` the DLQ entry. An entry whose job is no longer `failed` (already replayed) is deleted without replaying, so a replay is safe to repeat and to run twice at once; the `status='failed'` condition makes sure each job is replayed once. `last_error`, `gpu_ms_total` and old attempt rows are kept for history.
+
+`attempts` is not reset: attempt numbers key `generation_attempts` and fence workers, so they only go up; a reset would make the next claim collide with attempt 1's row. The job gets 4 more attempts by raising `max_attempts` instead. Since backoff grows with the attempt number, a replayed job's retries start with longer waits (still capped at 60s).
+
+The response says what happened: `{"replayed": [ids], "skipped": n, "remaining": n}`. Call again while `remaining > 0`.
 
 ---
 

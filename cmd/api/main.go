@@ -16,6 +16,7 @@ import (
 	"github.com/hash1khn/genqueue/internal/api"
 	"github.com/hash1khn/genqueue/internal/auth"
 	"github.com/hash1khn/genqueue/internal/bootstrap"
+	"github.com/hash1khn/genqueue/internal/dlq"
 	"github.com/hash1khn/genqueue/internal/queue"
 	"github.com/hash1khn/genqueue/internal/ratelimit"
 	"github.com/hash1khn/genqueue/internal/storage"
@@ -54,6 +55,11 @@ func run() error {
 		return err
 	}
 
+	if cfg.AdminAPIKey == "" {
+		logger.Info("ADMIN_API_KEY not set: the /admin endpoints are off")
+	}
+	q, adm := queue.New(rdb), admission.New(rdb)
+
 	srv := &http.Server{
 		Addr: cfg.HTTPAddr,
 		Handler: api.NewRouter(api.Deps{
@@ -66,11 +72,13 @@ func run() error {
 			Generations:  db, // *store.Store satisfies api.GenerationStore
 			Outputs:      outputs,
 			OutputURLTTL: cfg.OutputURLTTL,
-			Cancels:      queue.New(rdb), // DELETE signals running workers through gen:cancel
+			Cancels:      q, // DELETE signals running workers through gen:cancel
 			RateLimiter:  ratelimit.New(rdb),
-			Admission:    admission.New(rdb),
+			Admission:    adm,
 			MaxBacklog:   map[string]int64{"high": cfg.QueueMaxBacklogHigh, "low": cfg.QueueMaxBacklogLow},
 			LeaseTTL:     cfg.LeaseTTL,
+			AdminKey:     cfg.AdminAPIKey,
+			DLQ:          dlq.New(db, q, adm, logger),
 		}),
 		ReadHeaderTimeout: 5 * time.Second, // stops clients that open connections and send headers slowly
 		IdleTimeout:       60 * time.Second,

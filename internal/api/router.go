@@ -27,6 +27,8 @@ type Deps struct {
 	Admission    Admitter         // optional; without it there's no admission control
 	MaxBacklog   map[string]int64 // lane → queue depth at which new jobs get 429 queue_full
 	LeaseTTL     time.Duration    // the workers' lease length, to estimate a dead worker's GPU time on cancel
+	AdminKey     string           // ADMIN_API_KEY; empty turns the /admin routes off
+	DLQ          DLQReplayer      // needed for /admin/dlq/replay
 }
 
 // NewRouter builds the HTTP handler for the API.
@@ -55,6 +57,16 @@ func NewRouter(d Deps) http.Handler {
 		r.Get("/generations/{id}", g.get)
 		r.Delete("/generations/{id}", g.cancel)
 	})
+
+	// Operator endpoints. Without an admin key they don't exist (404), so an
+	// unset ADMIN_API_KEY can never mean "no key needed".
+	if d.AdminKey != "" && d.DLQ != nil {
+		a := &admin{dlq: d.DLQ, log: d.Logger}
+		r.Route("/admin", func(r chi.Router) {
+			r.Use(requireAdmin(d.AdminKey))
+			r.Post("/dlq/replay", a.replayDLQ)
+		})
+	}
 
 	return r
 }
