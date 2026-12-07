@@ -130,7 +130,8 @@ Integration tests run against real Postgres and Redis (they're skipped by a plai
 - A worker is killed mid-job: another one takes the message over (`XAUTOCLAIM`), reclaims the job after its lease expires, and finishes it; the lost attempt's GPU time is recorded as an estimate.
 - A job 5× longer than the reclaim threshold runs once, and its message never moves (heartbeat resets its idle time).
 - A worker that lost its lease can't overwrite the new owner's result (fenced writes), whether it notices at a heartbeat or only when saving the outcome.
-- Transient errors retry through the outbox; permanent errors go straight to the DLQ.
+- Transient errors retry through the outbox; permanent errors go straight to the DLQ. A poison job (its worker dies on every attempt) is failed and dead-lettered once its attempts run out, instead of being run again.
+- A delayed retry published to an idle worker is claimed and run, never dropped as stale (the relay requeues before it publishes).
 - 50 concurrent requests against a rate-limit bucket of 10 let exactly 10 through (the token bucket is one atomic Lua script); 50 concurrent submissions from a tenant with `max_in_flight` 5 admit exactly 5.
 - Every way a job ends (succeeded, failed, cancelled while running, cancelled on a dead worker, retried and then finished) frees the tenant's in-flight slot exactly once.
 - Two admins replaying the DLQ at once: each failed job is re-enqueued once, gets one outbox row and is counted in flight once.
@@ -176,7 +177,7 @@ Go · chi · pgx · PostgreSQL · Redis Streams · S3 (RustFS locally, Cloudflar
 
 - [x] M1: API, idempotent submission, Postgres schema
 - [x] M2: Outbox relay, Redis Streams, worker pool, mock GPU provider, S3 outputs, crash recovery
-- [ ] M3: Retries + DLQ, cancellation, priority lanes, admission control, graceful shutdown
+- [x] M3: Retries + DLQ, cancellation, priority lanes, admission control, graceful shutdown
 - [ ] M4: Metrics, tracing, SSE, k6 benchmarks, ADRs
 - [ ] M5: MCP server, real provider adapter, signed webhooks, Kubernetes + queue-depth autoscaling
 

@@ -519,6 +519,46 @@ func TestPermanentFailureGoesToDLQ(t *testing.T) {
 	}
 }
 
+// A poison job kills its worker every time. When the worker dies on the last
+// attempt, the next worker to get the message fails the job instead of running
+// it again: failed, copied to the DLQ as lease_lost, and its slot freed.
+func TestPoisonJobGoesToDLQ(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	e.holdOtherSlot(t)
+	id := e.submit(t, "mock-image-fast", "poison")
+	// One attempt allowed, so the attempt the doomed worker starts is the last.
+	if _, err := e.db.Exec(ctx, `UPDATE generations SET max_attempts = 1 WHERE id = $1`, id); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := fastConfig("survivor")
+	msgs, err := e.q.ReadNow(ctx, "doomed", queue.StreamHigh)
+	if err != nil || len(msgs) != 1 {
+		t.Fatalf("read: %v, %d messages", err, len(msgs))
+	}
+	if a, _, err := e.s.Claim(ctx, id, "doomed", cfg.LeaseTTL); err != nil || a != store.ClaimRun {
+		t.Fatalf("claim = (%v, %v)", a, err)
+	}
+	// "doomed" dies: no heartbeat, no outcome. The survivor takes the message
+	// over once its idle time runs out and the lease has expired.
+	prov := &fakeProvider{}
+	e.startPool(t, cfg, prov, &memUploader{})
+
+	j := e.waitStatus(t, id, store.StatusFailed, 3*time.Second)
+	if j.Attempts != 1 || prov.callsFor(id) != 0 {
+		t.Errorf("job = %+v, provider calls = %d; the poison job must not run again", j, prov.callsFor(id))
+	}
+	waitFor(t, time.Second, "DLQ entry", func() bool {
+		return e.rdb.XLen(ctx, queue.StreamDead).Val() == 1
+	})
+	entry := e.rdb.XRange(ctx, queue.StreamDead, "-", "+").Val()[0].Values
+	if entry["generation_id"] != id || entry["reason"] != store.OutcomeLeaseLost {
+		t.Errorf("DLQ entry = %v", entry)
+	}
+	e.waitInflight(t, 1)
+}
+
 // --- unit tests ------------------------------------------------------------------
 
 func TestBackoffFullJitter(t *testing.T) {
