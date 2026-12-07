@@ -1,6 +1,8 @@
 // Package testutil connects integration tests to the test database and Redis
 // DB that `make test` provides (TEST_DATABASE_URL, TEST_REDIS_URL). Tests that
-// use it are skipped when those variables are unset.
+// use it are skipped when those variables are unset, so a plain `go test ./...`
+// runs only the unit tests. With CI set they fail instead: a CI run that
+// silently skipped them would report green without testing anything.
 package testutil
 
 import (
@@ -24,7 +26,7 @@ func Postgres(t *testing.T) (*store.Store, *pgxpool.Pool) {
 	t.Helper()
 	url := os.Getenv("TEST_DATABASE_URL")
 	if url == "" {
-		t.Skip("TEST_DATABASE_URL not set; run integration tests with `make test`")
+		skipOrFail(t, "TEST_DATABASE_URL")
 	}
 	cfg, err := pgxpool.ParseConfig(url)
 	if err != nil {
@@ -86,7 +88,7 @@ func Redis(t *testing.T) *redis.Client {
 	t.Helper()
 	url := os.Getenv("TEST_REDIS_URL")
 	if url == "" {
-		t.Skip("TEST_REDIS_URL not set; run integration tests with `make test`")
+		skipOrFail(t, "TEST_REDIS_URL")
 	}
 	opts, err := redis.ParseURL(url)
 	if err != nil {
@@ -107,4 +109,13 @@ func Redis(t *testing.T) *redis.Client {
 	clear()
 	t.Cleanup(clear)
 	return rdb
+}
+
+func skipOrFail(t *testing.T, env string) {
+	t.Helper()
+	msg := env + " not set; run integration tests with `make test`"
+	if os.Getenv("CI") != "" {
+		t.Fatal(msg)
+	}
+	t.Skip(msg)
 }

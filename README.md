@@ -59,7 +59,7 @@ flowchart LR
 
 ## Quickstart
 
-Prerequisites: Go 1.27+, Docker, and [goose](https://github.com/pressly/goose) (`go install github.com/pressly/goose/v3/cmd/goose@latest`).
+Prerequisites: Go 1.27+ and Docker. Migrations run through `cmd/migrate` (the goose library with migrations embedded), so there is nothing else to install.
 
 ```bash
 git clone https://github.com/hash1khn/genqueue && cd genqueue
@@ -116,7 +116,10 @@ curl -N localhost:8080/v1/generations/0193a7c2-.../events -H "Authorization: Bea
 ## Testing
 
 ```bash
-make test   # unit + integration tests, race detector on, against a separate genqueue_test DB and Redis DB 1
+make test    # unit + integration tests, race detector on, against a separate genqueue_test DB and Redis DB 1
+make check   # gofmt, go vet, staticcheck, then make test: what every commit must pass
+make hooks   # once per clone: run make check before every git push
+make job ID=<generation id>   # one job's row, attempts, outbox row and stream state
 ```
 
 Integration tests run against real Postgres and Redis (they're skipped by a plain `go test ./...` without the stack). Beyond the happy path, they cover the failure cases the design exists for:

@@ -1,0 +1,4 @@
+- Design, job lifecycle and milestones (with each one's "done when"): `docs/ARCHITECTURE.md`; claim, lease and fencing in §4.3, milestones in §9.
+- Tests: `make up`, then `make test`. A plain `go test ./...` skips every integration test. `make check` must pass before a commit.
+- Review rules: `CODING_STANDARDS.md`.
+- Inspect one job (row, attempts, outbox, streams, pending): `make job ID=<id>`.

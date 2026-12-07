@@ -1,0 +1,4 @@
+#!/bin/sh
+# Installed by `make hooks`. Blocks a push unless `make check` passes
+# (needs the local stack: `make up`). Skip once with `git push --no-verify`.
+exec make check

@@ -58,7 +58,8 @@ genqueue/
 ├── cmd/
 │   ├── api/main.go
 │   ├── relay/main.go
-│   └── worker/main.go
+│   ├── worker/main.go
+│   └── migrate/main.go   # goose library, migrations embedded
 ├── internal/
 │   ├── api/          # handlers, middleware, request/response types
 │   ├── auth/         # API key → tenant
@@ -73,7 +74,7 @@ genqueue/
 │   ├── admission/    # queue depth + tenant in-flight checks (Lua)
 │   ├── events/       # Pub/Sub publish + SSE streaming
 │   └── telemetry/    # Prometheus metrics, OTel setup, slog
-├── migrations/       # goose SQL migrations + seed
+├── migrations/       # goose SQL migrations + seed, embedded via //go:embed
 ├── deploy/           # docker-compose.yml (local stack), prometheus.yml, grafana dashboards
 ├── loadtest/         # k6 scripts
 ├── mcp/              # TypeScript MCP server (M5)
@@ -498,7 +499,7 @@ Use `slog` JSON with `generation_id`, `tenant_id`, `attempt`, `worker_id` and `t
 ## 8. Testing
 
 - **Unit:** backoff bounds, canonical request hashing, error classification, the Retry-After calculation (including zero throughput), the lane weighting ratio, the claim decision table.
-- **Integration** (`make test`: the compose stack's Postgres and Redis, using a separate `genqueue_test` database and Redis DB 1; skipped when `TEST_DATABASE_URL` / `TEST_REDIS_URL` are unset):
+- **Integration** (`make test`: the compose stack's Postgres and Redis, using a separate `genqueue_test` database and Redis DB 1; skipped when `TEST_DATABASE_URL` / `TEST_REDIS_URL` are unset, and failed instead when `CI` is set; `make check` adds gofmt, `go vet` and staticcheck):
   - the idempotency race: fire 20 identical POSTs concurrently and expect exactly 1 job and `inflight = 1`
   - the tenant concurrency race: fire `max_in_flight + 10` distinct POSTs concurrently and expect exactly `max_in_flight` admitted
   - the claim under concurrent workers
