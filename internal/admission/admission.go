@@ -13,6 +13,7 @@ package admission
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"strconv"
@@ -120,6 +121,24 @@ func (a *Admission) Readmit(ctx context.Context, tenantID string) error {
 type Drift struct {
 	TenantID string
 	Was, Now int // Redis's count before, Postgres's count it was set to
+}
+
+// Counters reads every tenant's in-flight counter, without changing any.
+// make verify compares them with Postgres.
+func (a *Admission) Counters(ctx context.Context) (map[string]int, error) {
+	out := map[string]int{}
+	iter := a.rdb.Scan(ctx, 0, InFlightKey("*"), 500).Iterator()
+	for key := range iter.Vals(ctx) {
+		n, err := a.rdb.Get(ctx, key).Int()
+		if err != nil && !errors.Is(err, redis.Nil) { // deleted since the scan: 0
+			return nil, fmt.Errorf("read %s: %w", key, err)
+		}
+		out[strings.TrimPrefix(key, InFlightKey(""))] = n
+	}
+	if err := iter.Err(); err != nil {
+		return nil, fmt.Errorf("scan in-flight counters: %w", err)
+	}
+	return out, nil
 }
 
 // Resync sets every tenant's in-flight counter to the authoritative count from

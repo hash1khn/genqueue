@@ -12,7 +12,7 @@ TEST_REDIS_URL    ?= redis://localhost:6379/1
 MIGRATE := go run ./cmd/migrate
 
 .DEFAULT_GOAL := help
-.PHONY: help up down logs psql migrate migrate-down build run run-api run-relay run-worker test test-db check fmt job hooks
+.PHONY: help up down logs psql migrate migrate-down build run run-api run-relay run-worker test test-db check fmt job hooks verify
 
 help: ## List targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-14s %s\n", $$1, $$2}'
@@ -68,6 +68,9 @@ check: ## Everything a commit must pass: gofmt, go vet, staticcheck, then make t
 	go vet ./...
 	go tool staticcheck ./...
 	$(MAKE) test
+
+verify: ## Check the post-load-test invariants (waits up to WAIT, default 60s, for jobs to drain)
+	@LOG_LEVEL=warn go run ./cmd/verify -wait $(or $(WAIT),60s)
 
 hooks: ## Install the git pre-push hook that runs make check
 	git config core.hooksPath .githooks

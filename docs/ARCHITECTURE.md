@@ -579,10 +579,14 @@ Use `slog` JSON with `generation_id`, `tenant_id`, `attempt`, `worker_id` and `t
 | `flaky.js` | 20% transient failures: retries succeed, wasted GPU-seconds are reported |
 | `idempotency.js` | Duplicate submissions never create duplicate jobs |
 
-After each run, `make verify` checks the invariants with SQL and Redis:
+After each run, `make verify` (`cmd/verify`, `internal/verify`) waits up to `WAIT` (default 60s) for in-flight jobs to drain, then checks the invariants with SQL and Redis, printing `PASS`/`FAIL` per line and exiting 1 on any failure:
 - **every admitted job ends in a terminal state**
 - no `generation_attempts` row is left with `outcome IS NULL`
+- the outbox is empty, and both lanes hold no entries and nothing pending
 - once the system is idle, `inflight:{tenant}` matches the Postgres count for every tenant
+- every job's `gpu_ms_total` equals the sum of its attempts' `gpu_ms` (nothing double-counted or dropped by fencing, estimates or replays)
+
+Run it with the relay and a worker still up: draining needs them.
 
 ---
 
