@@ -15,6 +15,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/hash1khn/genqueue/internal/auth"
+	"github.com/hash1khn/genqueue/internal/events"
 	"github.com/hash1khn/genqueue/internal/store"
 )
 
@@ -23,14 +24,29 @@ import (
 type fakeStore struct {
 	mu        sync.Mutex
 	byID      map[string]store.Generation
-	published []string // job IDs sent to PublishCancel
+	published []string                  // job IDs sent to PublishCancel
+	events    map[string][]events.Event // job ID → events sent to Publish
 
 	createErr error // CreateGeneration fails with this
 	loseRace  bool  // CreateGeneration acts as if a concurrent identical request inserted first
 }
 
 func newFakeStore() *fakeStore {
-	return &fakeStore{byID: make(map[string]store.Generation)}
+	return &fakeStore{byID: make(map[string]store.Generation), events: map[string][]events.Event{}}
+}
+
+// Publish makes the fake the router's EventPublisher too.
+func (f *fakeStore) Publish(_ context.Context, id string, e events.Event) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.events[id] = append(f.events[id], e)
+	return nil
+}
+
+func (f *fakeStore) eventsOf(id string) []events.Event {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.events[id]
 }
 
 func (f *fakeStore) GetByIdempotencyKey(_ context.Context, tenantID, key string) (store.Generation, error) {
@@ -141,6 +157,7 @@ func testServer(t *testing.T, opts ...func(*Deps)) (http.Handler, *fakeStore) {
 		Auth:        auth.New(lookup, 0),
 		Generations: fs,
 		Cancels:     fs,
+		Events:      fs,
 	}
 	for _, o := range opts {
 		o(&d)

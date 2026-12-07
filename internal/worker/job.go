@@ -11,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/hash1khn/genqueue/internal/events"
 	"github.com/hash1khn/genqueue/internal/models"
 	"github.com/hash1khn/genqueue/internal/provider"
 	"github.com/hash1khn/genqueue/internal/queue"
@@ -61,15 +62,39 @@ func (p *Pool) handle(ctx context.Context, m queue.Message) {
 		log.Debug("stale or duplicate message")
 		p.ack(ctx, log, m)
 	case store.ClaimFailed:
+		const lastError = "attempts exhausted (lease lost)"
 		log.Warn("dead worker's job has no attempts left: failed")
-		p.deadLetter(ctx, log, m.GenerationID, "lease_lost", "attempts exhausted (lease lost)")
+		p.deadLetter(ctx, log, m.GenerationID, "lease_lost", lastError)
 		p.ack(ctx, log, m)
 		p.release(ctx, log, job.TenantID)
+		p.publish(ctx, log, m.GenerationID, events.Done(store.StatusFailed, lastError))
 	case store.ClaimCancelled:
 		log.Info("dead worker's job was cancel-requested: cancelled")
 		p.ack(ctx, log, m)
 		p.release(ctx, log, job.TenantID)
+		p.publish(ctx, log, m.GenerationID, events.Done(store.StatusCancelled, ""))
 	}
+}
+
+// publish sends a live event for SSE. Events are best effort: a client
+// that misses one still gets the real state from Postgres, so a failure is
+// only logged.
+func (p *Pool) publish(ctx context.Context, log *slog.Logger, id string, e events.Event) {
+	if p.ev == nil {
+		return
+	}
+	if err := p.ev.Publish(ctx, id, e); err != nil {
+		log.Debug("publish event", "type", e.Type, "err", err)
+	}
+}
+
+// outcomeEvent is the event announcing a recorded outcome: done for a
+// terminal status, a status event for a scheduled retry.
+func outcomeEvent(o store.Outcome) events.Event {
+	if o.Status == store.StatusRetryScheduled {
+		return events.Status(o.Status, o.Attempt, o.Error)
+	}
+	return events.Done(o.Status, o.Error)
 }
 
 // release frees the tenant's in-flight slot. Call it only from the code that
@@ -100,6 +125,7 @@ func (p *Pool) recordFinished(ctx context.Context, log *slog.Logger, lane string
 func (p *Pool) run(ctx, jobCtx context.Context, cancelJob context.CancelCauseFunc, log *slog.Logger, m queue.Message, job store.ClaimedJob) {
 	log = log.With("attempt", job.Attempt, "model", job.Model)
 	log.Info("job started")
+	p.publish(ctx, log, job.ID, events.Status(store.StatusRunning, job.Attempt, ""))
 
 	timeout := time.Minute
 	if model, ok := models.Lookup(job.Model); ok {
@@ -120,7 +146,7 @@ func (p *Pool) run(ctx, jobCtx context.Context, cancelJob context.CancelCauseFun
 	start := time.Now()
 	res, err := p.prov.Generate(runCtx, provider.Request{
 		GenerationID: job.ID, Model: job.Model, Prompt: job.Prompt, Params: params,
-	}, func(pct int) { log.Debug("progress", "pct", pct) })
+	}, func(pct int) { p.publish(ctx, log, job.ID, events.Progress(pct)) })
 	gpu := time.Since(start)
 
 	var outputKey string
@@ -193,6 +219,7 @@ func (p *Pool) run(ctx, jobCtx context.Context, cancelJob context.CancelCauseFun
 	if o.Status != store.StatusRetryScheduled { // a job waiting for its retry is still in flight
 		p.release(ctx, log, job.TenantID)
 	}
+	p.publish(ctx, log, job.ID, outcomeEvent(o))
 
 	attrs := []any{"status", o.Status, "gpu_ms", o.GPUMs}
 	if o.Error != "" {

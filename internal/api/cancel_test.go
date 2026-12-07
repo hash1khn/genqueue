@@ -8,6 +8,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/hash1khn/genqueue/internal/events"
 	"github.com/hash1khn/genqueue/internal/store"
 )
 
@@ -64,6 +65,15 @@ func TestCancel(t *testing.T) {
 			}
 			if published := slices.Contains(fs.published, id); published != tt.wantPublish {
 				t.Errorf("gen:cancel published = %v, want %v", published, tt.wantPublish)
+			}
+			// Only a cancel that finished the job announces it; on a 202 the
+			// worker publishes done when it actually stops.
+			var wantEvents []events.Event
+			if tt.wantCode == http.StatusOK {
+				wantEvents = []events.Event{events.Done(store.StatusCancelled, "")}
+			}
+			if got := fs.eventsOf(id); !slices.Equal(got, wantEvents) {
+				t.Errorf("events = %+v, want %+v", got, wantEvents)
 			}
 		})
 	}

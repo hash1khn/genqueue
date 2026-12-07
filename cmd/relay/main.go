@@ -11,6 +11,7 @@ import (
 
 	"github.com/hash1khn/genqueue/internal/admission"
 	"github.com/hash1khn/genqueue/internal/bootstrap"
+	"github.com/hash1khn/genqueue/internal/events"
 	"github.com/hash1khn/genqueue/internal/outbox"
 	"github.com/hash1khn/genqueue/internal/queue"
 )
@@ -39,7 +40,7 @@ func run() error {
 	}
 
 	relay := outbox.NewRelay(deps.DB, q, log, cfg.RelayInterval)
-	reconciler := outbox.NewReconciler(deps.DB, q, admission.New(deps.Redis), log, outbox.ReconcilerConfig{
+	reconciler := outbox.NewReconciler(deps.DB, q, admission.New(deps.Redis), events.NewPublisher(deps.Redis), log, outbox.ReconcilerConfig{
 		Interval:    cfg.ReconcileInterval,
 		QueuedAfter: cfg.ReconcileQueuedAfter,
 		LeaseAfter:  cfg.ReconcileLeaseAfter,

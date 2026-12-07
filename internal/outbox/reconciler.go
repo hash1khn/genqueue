@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/hash1khn/genqueue/internal/admission"
+	"github.com/hash1khn/genqueue/internal/events"
 	"github.com/hash1khn/genqueue/internal/queue"
 	"github.com/hash1khn/genqueue/internal/store"
 )
@@ -34,19 +35,25 @@ type InFlight interface {
 	Resync(ctx context.Context, counts map[string]int) ([]admission.Drift, error)
 }
 
+// Events publishes a job's live status for SSE. *events.Publisher implements it.
+type Events interface {
+	Publish(ctx context.Context, generationID string, e events.Event) error
+}
+
 // Reconciler repairs state that Redis lost. Postgres is the source of truth,
 // so anything missing from Redis can be rebuilt from it.
 type Reconciler struct {
 	db       *store.Store
 	q        *queue.Queue
 	inflight InFlight // nil: no counters to repair
+	events   Events   // nil: no live events
 	log      *slog.Logger
 	cfg      ReconcilerConfig
 	runID    string // last seen Redis run_id; a change means Redis restarted
 }
 
-func NewReconciler(db *store.Store, q *queue.Queue, inflight InFlight, log *slog.Logger, cfg ReconcilerConfig) *Reconciler {
-	return &Reconciler{db: db, q: q, inflight: inflight, log: log.With("component", "reconciler"), cfg: cfg}
+func NewReconciler(db *store.Store, q *queue.Queue, inflight InFlight, ev Events, log *slog.Logger, cfg ReconcilerConfig) *Reconciler {
+	return &Reconciler{db: db, q: q, inflight: inflight, events: ev, log: log.With("component", "reconciler"), cfg: cfg}
 }
 
 // Run reconciles once at startup and then every Interval until ctx is cancelled.
@@ -109,6 +116,7 @@ func (r *Reconciler) reconcile(ctx context.Context) error {
 				r.log.Warn("release in-flight slot", "generation_id", j.ID, "err", err)
 			}
 		}
+		r.publish(ctx, j)
 	}
 
 	// 3. In-flight counters: reset every tenant's to the count in Postgres.
@@ -129,4 +137,20 @@ func (r *Reconciler) reconcile(ctx context.Context) error {
 		r.log.Warn("in-flight counter had drifted; reset from Postgres", "tenant_id", d.TenantID, "was", d.Was, "now", d.Now)
 	}
 	return nil
+}
+
+// publish announces what happened to a recovered job: done if it was failed
+// or cancelled, a status event if it went back to the queue. Best effort, as
+// everywhere: SSE clients read the real state from Postgres.
+func (r *Reconciler) publish(ctx context.Context, j store.Recovered) {
+	if r.events == nil {
+		return
+	}
+	e := events.Done(j.Status, j.LastError)
+	if j.Status == store.StatusQueued {
+		e = events.Status(j.Status, 0, "")
+	}
+	if err := r.events.Publish(ctx, j.ID, e); err != nil {
+		r.log.Debug("publish event", "generation_id", j.ID, "err", err)
+	}
 }

@@ -13,6 +13,7 @@ import (
 
 	"github.com/hash1khn/genqueue/internal/admission"
 	"github.com/hash1khn/genqueue/internal/bootstrap"
+	"github.com/hash1khn/genqueue/internal/events"
 	"github.com/hash1khn/genqueue/internal/provider"
 	"github.com/hash1khn/genqueue/internal/queue"
 	"github.com/hash1khn/genqueue/internal/storage"
@@ -70,8 +71,15 @@ func run() error {
 		AutoclaimInterval: cfg.AutoclaimInterval,
 		AutoclaimMinIdle:  cfg.AutoclaimMinIdle,
 		ShutdownGrace:     cfg.ShutdownGrace,
-	}, deps.DB, q, provider.NewMock(cfg.MockLatencyScale, cfg.MockFailureScale), outputs,
-		admission.New(deps.Redis), deps.Log)
+	}, worker.Deps{
+		DB:        deps.DB,
+		Queue:     q,
+		Provider:  provider.NewMock(cfg.MockLatencyScale, cfg.MockFailureScale),
+		Outputs:   outputs,
+		Admission: admission.New(deps.Redis),
+		Events:    events.NewPublisher(deps.Redis),
+		Log:       deps.Log,
+	})
 
 	return pool.Run(ctx)
 }

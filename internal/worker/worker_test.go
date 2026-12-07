@@ -20,6 +20,7 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"github.com/hash1khn/genqueue/internal/admission"
+	"github.com/hash1khn/genqueue/internal/events"
 	"github.com/hash1khn/genqueue/internal/outbox"
 	"github.com/hash1khn/genqueue/internal/provider"
 	"github.com/hash1khn/genqueue/internal/queue"
@@ -30,14 +31,16 @@ import (
 // --- fakes -----------------------------------------------------------------------
 
 // fakeProvider counts calls per job and runs fn (or a plain delay) for each.
+// Every call first reports the percentages in progress, if any.
 type fakeProvider struct {
-	mu    sync.Mutex
-	calls map[string]int
-	delay time.Duration
-	fn    func(ctx context.Context, req provider.Request, call int) (provider.Result, error)
+	mu       sync.Mutex
+	calls    map[string]int
+	delay    time.Duration
+	progress []int
+	fn       func(ctx context.Context, req provider.Request, call int) (provider.Result, error)
 }
 
-func (f *fakeProvider) Generate(ctx context.Context, req provider.Request, _ func(int)) (provider.Result, error) {
+func (f *fakeProvider) Generate(ctx context.Context, req provider.Request, progress func(int)) (provider.Result, error) {
 	f.mu.Lock()
 	if f.calls == nil {
 		f.calls = map[string]int{}
@@ -45,6 +48,10 @@ func (f *fakeProvider) Generate(ctx context.Context, req provider.Request, _ fun
 	f.calls[req.GenerationID]++
 	call := f.calls[req.GenerationID]
 	f.mu.Unlock()
+
+	for _, pct := range f.progress {
+		progress(pct)
+	}
 
 	if f.fn != nil {
 		return f.fn(ctx, req, call)
@@ -168,7 +175,9 @@ func (e *env) startPool(t *testing.T, cfg Config, p provider.Provider, up Upload
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		New(cfg, e.s, e.q, p, up, e.adm, e.log).Run(ctx) //nolint:errcheck
+		New(cfg, Deps{
+			DB: e.s, Queue: e.q, Provider: p, Outputs: up, Admission: e.adm, Events: events.NewPublisher(e.rdb), Log: e.log,
+		}).Run(ctx) //nolint:errcheck
 	}()
 	t.Cleanup(func() { cancel(); <-done }) // runs before the tenant cleanup (LIFO)
 }

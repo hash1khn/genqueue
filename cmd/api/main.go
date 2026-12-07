@@ -17,6 +17,7 @@ import (
 	"github.com/hash1khn/genqueue/internal/auth"
 	"github.com/hash1khn/genqueue/internal/bootstrap"
 	"github.com/hash1khn/genqueue/internal/dlq"
+	"github.com/hash1khn/genqueue/internal/events"
 	"github.com/hash1khn/genqueue/internal/queue"
 	"github.com/hash1khn/genqueue/internal/ratelimit"
 	"github.com/hash1khn/genqueue/internal/storage"
@@ -73,6 +74,7 @@ func run() error {
 			Outputs:      outputs,
 			OutputURLTTL: cfg.OutputURLTTL,
 			Cancels:      q, // DELETE signals running workers through gen:cancel
+			Events:       events.NewPublisher(rdb),
 			RateLimiter:  ratelimit.New(rdb),
 			Admission:    adm,
 			MaxBacklog:   map[string]int64{"high": cfg.QueueMaxBacklogHigh, "low": cfg.QueueMaxBacklogLow},

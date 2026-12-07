@@ -23,6 +23,7 @@ type Deps struct {
 	Outputs      OutputSigner     // optional; without it output_url stays null
 	OutputURLTTL time.Duration    // how long a presigned output link works
 	Cancels      CancelPublisher  // optional; without it running jobs stop at their next heartbeat
+	Events       EventPublisher   // optional; without it no live events are published
 	RateLimiter  RateLimiter      // optional; without it submissions aren't rate limited
 	Admission    Admitter         // optional; without it there's no admission control
 	MaxBacklog   map[string]int64 // lane → queue depth at which new jobs get 429 queue_full
@@ -36,7 +37,7 @@ func NewRouter(d Deps) http.Handler {
 	h := &health{checks: d.Checks, timeout: 2 * time.Second, log: d.Logger}
 	g := &generations{
 		store: d.Generations, outputs: d.Outputs, urlTTL: d.OutputURLTTL,
-		cancels: d.Cancels, limiter: d.RateLimiter, leaseTTL: d.LeaseTTL, log: d.Logger,
+		cancels: d.Cancels, events: d.Events, limiter: d.RateLimiter, leaseTTL: d.LeaseTTL, log: d.Logger,
 		admission: d.Admission, maxBacklog: d.MaxBacklog,
 	}
 

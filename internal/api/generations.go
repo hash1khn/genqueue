@@ -19,6 +19,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/hash1khn/genqueue/internal/admission"
+	"github.com/hash1khn/genqueue/internal/events"
 	"github.com/hash1khn/genqueue/internal/models"
 	"github.com/hash1khn/genqueue/internal/ratelimit"
 	"github.com/hash1khn/genqueue/internal/store"
@@ -71,11 +72,18 @@ type CancelPublisher interface {
 	PublishCancel(ctx context.Context, generationID string) error
 }
 
+// EventPublisher sends a job's live events to SSE clients (gen:events:{id}).
+// *events.Publisher implements it.
+type EventPublisher interface {
+	Publish(ctx context.Context, generationID string, e events.Event) error
+}
+
 type generations struct {
 	store    GenerationStore
 	outputs  OutputSigner // nil: output_url is always null
 	urlTTL   time.Duration
 	cancels  CancelPublisher // nil: running jobs stop at their worker's next heartbeat
+	events   EventPublisher  // nil: no live events
 	limiter  RateLimiter     // nil: no rate limit
 	leaseTTL time.Duration
 	log      *slog.Logger
@@ -420,6 +428,17 @@ func (h *generations) release(r *http.Request, tenantID string) {
 	}
 }
 
+// publish sends a live event. Like release it outlives the request; a failure
+// is only logged, because SSE clients read the real state from Postgres.
+func (h *generations) publish(r *http.Request, id string, e events.Event) {
+	if h.events == nil {
+		return
+	}
+	if err := h.events.Publish(context.WithoutCancel(r.Context()), id, e); err != nil {
+		h.log.DebugContext(r.Context(), "publish event", "generation_id", id, "type", e.Type, "err", err)
+	}
+}
+
 // replay answers a request whose idempotency key was already used: the
 // original job if the body matches, 409 if the key is being reused for
 // something different.
@@ -496,6 +515,7 @@ func (h *generations) cancel(w http.ResponseWriter, r *http.Request) {
 	status := http.StatusOK
 	if result == store.CancelledNow {
 		h.release(r, tenant.ID) // the job is finished: its slot is free
+		h.publish(r, id, events.Done(store.StatusCancelled, ""))
 	}
 	if result == store.CancelRequested { // the worker releases the slot when it stops
 		status = http.StatusAccepted

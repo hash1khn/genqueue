@@ -3,14 +3,28 @@ package outbox
 import (
 	"context"
 	"log/slog"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/hash1khn/genqueue/internal/admission"
+	"github.com/hash1khn/genqueue/internal/events"
 	"github.com/hash1khn/genqueue/internal/queue"
 	"github.com/hash1khn/genqueue/internal/store"
 	"github.com/hash1khn/genqueue/internal/testutil"
 )
+
+// recordedEvents is an Events that remembers what it was given. reconcile
+// runs on the test's goroutine, so it needs no lock.
+type recordedEvents struct{ byID map[string][]events.Event }
+
+func (r *recordedEvents) Publish(_ context.Context, id string, e events.Event) error {
+	if r.byID == nil {
+		r.byID = map[string][]events.Event{}
+	}
+	r.byID[id] = append(r.byID[id], e)
+	return nil
+}
 
 // The in-flight counter goes wrong in the ways it can in production, and one
 // reconcile puts it right from Postgres.
@@ -53,7 +67,8 @@ func TestReconcileRepairsInFlightCounter(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	r := NewReconciler(s, queue.New(rdb), adm, slog.New(slog.DiscardHandler), ReconcilerConfig{
+	ev := &recordedEvents{}
+	r := NewReconciler(s, queue.New(rdb), adm, ev, slog.New(slog.DiscardHandler), ReconcilerConfig{
 		Interval: time.Hour, QueuedAfter: time.Hour, LeaseAfter: time.Minute, LeaseTTL: 30 * time.Second,
 	})
 	if err := r.reconcile(ctx); err != nil {
@@ -66,6 +81,9 @@ func TestReconcileRepairsInFlightCounter(t *testing.T) {
 	}
 	if status != store.StatusCancelled {
 		t.Errorf("abandoned cancel-requested job is %s, want cancelled", status)
+	}
+	if want := []events.Event{events.Done(store.StatusCancelled, "")}; !slices.Equal(ev.byID[dead], want) {
+		t.Errorf("events for the abandoned job = %+v, want %+v", ev.byID[dead], want)
 	}
 	if n, err := rdb.Get(ctx, admission.InFlightKey(tn.ID)).Int(); err != nil || n != 2 {
 		t.Errorf("in-flight counter = (%d, %v), want 2: the two queued jobs", n, err)

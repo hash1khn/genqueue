@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/hash1khn/genqueue/internal/events"
 	"github.com/hash1khn/genqueue/internal/provider"
 	"github.com/hash1khn/genqueue/internal/queue"
 	"github.com/hash1khn/genqueue/internal/store"
@@ -38,6 +39,22 @@ type Admission interface {
 	RecordFinished(ctx context.Context, lane string) error // a message left the lane: feeds Retry-After
 }
 
+// Events publishes a job's live status for SSE. *events.Publisher implements it.
+type Events interface {
+	Publish(ctx context.Context, generationID string, e events.Event) error
+}
+
+// Deps are what a pool talks to.
+type Deps struct {
+	DB        *store.Store
+	Queue     *queue.Queue
+	Provider  provider.Provider
+	Outputs   Uploader
+	Admission Admission // optional: nil means no in-flight slots or throughput to update
+	Events    Events    // optional: nil means no live events
+	Log       *slog.Logger
+}
+
 // Pool is one worker process: two producers (the fetch loop and the autoclaim
 // loop) feeding Concurrency job goroutines through one channel.
 type Pool struct {
@@ -47,6 +64,7 @@ type Pool struct {
 	prov provider.Provider
 	out  Uploader
 	adm  Admission // nil: nothing to update
+	ev   Events    // nil: no events
 	log  *slog.Logger
 
 	// watches holds the cancel function of every job this process is handling,
@@ -58,10 +76,10 @@ type Pool struct {
 
 type watch struct{ cancel context.CancelCauseFunc }
 
-func New(cfg Config, db *store.Store, q *queue.Queue, prov provider.Provider, out Uploader, adm Admission, log *slog.Logger) *Pool {
+func New(cfg Config, d Deps) *Pool {
 	return &Pool{
-		cfg: cfg, db: db, q: q, prov: prov, out: out, adm: adm, log: log.With("worker_id", cfg.ID),
-		watches: map[string]map[*watch]struct{}{},
+		cfg: cfg, db: d.DB, q: d.Queue, prov: d.Provider, out: d.Outputs, adm: d.Admission, ev: d.Events,
+		log: d.Log.With("worker_id", cfg.ID), watches: map[string]map[*watch]struct{}{},
 	}
 }
 
