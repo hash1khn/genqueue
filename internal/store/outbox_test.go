@@ -7,6 +7,53 @@ import (
 	"time"
 )
 
+// An idle worker gets a message the moment the relay XADDs it, before the
+// relay's transaction commits. For a delayed retry, the job must already look
+// runnable to that worker. When the relay published first and only then set
+// retry_scheduled → queued, the worker saw retry_scheduled, dropped the
+// message as stale, and the job sat queued with no message until the
+// reconciler's stale-queue sweep (15 minutes).
+func TestRetryPublishedToAnIdleWorker(t *testing.T) {
+	s, tn := newTestStore(t)
+	ctx := context.Background()
+	g := create(t, s, tn.ID, "k1")
+	exec(t, s, `DELETE FROM outbox WHERE generation_id = $1`, g.ID)
+	j := claim(t, s, g.ID, "w1", ClaimRun)
+	if err := s.Finish(ctx, Outcome{GenerationID: g.ID, WorkerID: "w1", Attempt: j.Attempt,
+		Status: StatusRetryScheduled, Outcome: OutcomeTransientError, RetryAfter: 0}); err != nil {
+		t.Fatal(err)
+	}
+
+	type result struct {
+		action ClaimAction
+		err    error
+	}
+	claimed := make(chan result, 1)
+	if _, err := s.RelayOutbox(ctx, 100, func(_ context.Context, r OutboxRow) error {
+		if r.GenerationID != g.ID {
+			return nil
+		}
+		// The XADD has happened: a worker receives the message and claims.
+		go func() {
+			a, _, err := s.Claim(ctx, g.ID, "w2", ttl)
+			claimed <- result{a, err}
+		}()
+		// Give that claim time to finish if nothing makes it wait for us.
+		time.Sleep(200 * time.Millisecond)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	res := <-claimed
+	if res.err != nil || res.action != ClaimRun {
+		t.Fatalf("claim during publish = (%v, %v), want run", res.action, res.err)
+	}
+	if st := state(t, s, g.ID); st.Status != StatusRunning || st.Attempts != 2 {
+		t.Errorf("job = %+v, want running attempt 2", st)
+	}
+}
+
 func TestRelayOutboxPartialFailure(t *testing.T) {
 	s, tn := newTestStore(t)
 	ctx := context.Background()

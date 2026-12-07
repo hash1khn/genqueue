@@ -233,12 +233,14 @@ SELECT id, generation_id, lane, traceparent FROM outbox
  ORDER BY available_at
  LIMIT 100
  FOR UPDATE SKIP LOCKED;
--- for each row: UPDATE generations SET status='queued', queued_at=now()
---                WHERE id=$1 AND status='retry_scheduled';
---               XADD gen:q:{lane} * generation_id ... traceparent ...
-DELETE FROM outbox WHERE id = ANY($ids);
+UPDATE generations SET status='queued', queued_at=now()
+ WHERE id = ANY($generation_ids) AND status='retry_scheduled';
+-- for each row: XADD gen:q:{lane} * generation_id ... traceparent ...
+DELETE FROM outbox WHERE id = ANY($published_ids);
 COMMIT;
 ```
+
+The `UPDATE` must come before the `XADD`s. An idle worker receives a message the instant it's published, while this transaction is still open. Because the `UPDATE` already holds the job's row lock, the worker's claim waits for the `COMMIT` and then sees `queued`. Publishing first lets the worker see `retry_scheduled`, drop the message as stale, and leave the job `queued` with no message until the reconciler's stale sweep (`TestRetryPublishedToAnIdleWorker`).
 
 If the relay crashes after `XADD` but before `COMMIT`, the message gets published twice. That's fine, because workers are idempotent (→ ADR-0003). `SKIP LOCKED` lets you run two relays safely.
 

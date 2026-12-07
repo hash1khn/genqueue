@@ -55,6 +55,24 @@ func (s *Store) RelayOutbox(ctx context.Context, limit int, publish func(context
 		return 0, fmt.Errorf("read outbox: %w", err)
 	}
 
+	// Delayed retries become queued *before* their messages go out. An idle
+	// worker receives a message the instant it's published, while this
+	// transaction is still open. Because this UPDATE already holds the job's
+	// row lock, the worker's claim (SELECT … FOR UPDATE) waits for the commit
+	// and then sees queued. Published first, the worker would see
+	// retry_scheduled, drop the message as stale, and the job would sit queued
+	// with no message. If a publish fails below, its job stays queued and keeps
+	// its outbox row, so it goes out next round like any new job.
+	ids := make([]string, len(due))
+	for i, r := range due {
+		ids[i] = r.GenerationID
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE generations SET status = 'queued', queued_at = now()
+		 WHERE id = ANY($1) AND status = 'retry_scheduled'`, ids); err != nil {
+		return 0, fmt.Errorf("requeue retries: %w", err)
+	}
+
 	// Publish one by one. If Redis fails partway, keep what was published (delete
 	// those rows) and leave the rest for the next round.
 	var published []int64
@@ -63,12 +81,6 @@ func (s *Store) RelayOutbox(ctx context.Context, limit int, publish func(context
 		if err := publish(ctx, r); err != nil {
 			publishErr = err
 			break
-		}
-		// A delayed retry becomes queued again the moment it's published.
-		if _, err := tx.Exec(ctx, `
-			UPDATE generations SET status = 'queued', queued_at = now()
-			 WHERE id = $1 AND status = 'retry_scheduled'`, r.GenerationID); err != nil {
-			return 0, fmt.Errorf("requeue retry: %w", err)
 		}
 		published = append(published, r.ID)
 	}
