@@ -65,12 +65,18 @@ Prerequisites: Go 1.27+ and Docker. Migrations run through `cmd/migrate` (the go
 git clone https://github.com/hash1khn/genqueue && cd genqueue
 
 cp .env.example .env   # defaults point at the local stack
-make up                # Postgres 16, Redis 7 and RustFS (S3), waits until healthy
+make up                # Postgres 16, Redis 7, RustFS (S3), Prometheus, Grafana, Jaeger; waits until healthy
 make migrate           # schema + two demo tenants (pro, free)
 make run               # api, relay and worker together; Ctrl-C stops all three
 ```
 
 Or run each binary in its own terminal: `make run-api`, `make run-relay`, `make run-worker`. Start more workers with a distinct `WORKER_ID` and `WORKER_METRICS_ADDR` each (`WORKER_ID=w2 WORKER_METRICS_ADDR=:9093 make run-worker`). Prometheus metrics are on `:8080/metrics` (API), `:9091/metrics` (worker) and `:9092/metrics` (relay). Outputs are stored in RustFS; its console is at http://localhost:9001 (`genqueue` / `genqueue-secret`).
+
+| UI | URL |
+|---|---|
+| Grafana (the `genqueue` dashboard, no login locally) | http://localhost:3000 |
+| Jaeger (one trace per job, across api, relay and worker) | http://localhost:16686 |
+| Prometheus | http://localhost:9090 |
 
 Development and benchmarks run on the local stack. Configuration is env-only, so a hosted setup (Supabase, Upstash, Cloudflare R2) is a matter of changing `.env`; it is used only for a live demo. See [Hosted deployment](docs/ARCHITECTURE.md#hosted-deployment-m5). Run `make` to list the dev targets.
 
@@ -165,7 +171,7 @@ Each decision is recorded as an ADR with the alternatives I rejected:
 
 ## Observability
 
-Grafana dashboard (`deploy/grafana/`) shows queue depth per lane, queue-wait and run-time histograms, admission rejections by reason, retry and DLQ rates, and GPU-seconds spent vs wasted per model.
+Grafana dashboard (`deploy/grafana/`) shows queue depth per lane, queue-wait, end-to-end and run-time percentiles, API latency by route, admission rejections by reason, retry and DLQ rates, and GPU-seconds spent vs wasted per model. Every job is one trace in Jaeger, from the `POST` through the outbox and the queue to each attempt's provider call and upload; every response carries its `X-Trace-Id`, and every log line about a job its `trace_id`.
 
 <!-- TODO: dashboard screenshot -->
 

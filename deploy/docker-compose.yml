@@ -1,6 +1,11 @@
-# Local development stack. Prometheus, Grafana and Jaeger are added in M4.
+# Local development stack: the data stores, plus Prometheus, Grafana and Jaeger.
+# The genqueue binaries run on the host (make run); Prometheus scrapes them there.
 #   make up      start and wait until healthy
 #   make down    stop (data is kept in the named volumes)
+#
+#   Grafana     http://localhost:3000   (dashboard "genqueue"; no login locally)
+#   Prometheus  http://localhost:9090
+#   Jaeger      http://localhost:16686  (traces; OTLP in on :4318)
 name: genqueue
 
 services:
@@ -57,7 +62,48 @@ services:
       retries: 10
     restart: unless-stopped
 
+  prometheus:
+    image: prom/prometheus:v3.16.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=7d
+    ports:
+      - "127.0.0.1:9090:9090"
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - promdata:/prometheus
+    # The binaries run on the host. Docker Desktop resolves host.docker.internal
+    # by itself; on Linux this line maps it to the host.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:13.0.14
+    environment:
+      # Local only (bound to 127.0.0.1): open without a login, as an admin.
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/genqueue.json
+    ports:
+      - "127.0.0.1:3000:3000"
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+    depends_on: [prometheus, jaeger]
+    restart: unless-stopped
+
+  # Jaeger v2 all-in-one: receives OTLP and keeps traces in memory (lost on restart).
+  jaeger:
+    image: jaegertracing/jaeger:2.23.0
+    ports:
+      - "127.0.0.1:16686:16686" # UI
+      - "127.0.0.1:4318:4318"   # OTLP over HTTP, where the binaries send spans
+    restart: unless-stopped
+
 volumes:
   pgdata:
   redisdata:
   s3data:
+  promdata:

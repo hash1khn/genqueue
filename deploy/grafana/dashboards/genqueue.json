@@ -1,0 +1,156 @@
+{
+  "uid": "genqueue",
+  "title": "genqueue",
+  "description": "Queue health, latency, admission, retries and GPU cost. Metrics: docs/ARCHITECTURE.md §7.",
+  "tags": ["genqueue"],
+  "schemaVersion": 39,
+  "version": 1,
+  "editable": true,
+  "refresh": "5s",
+  "time": { "from": "now-15m", "to": "now" },
+  "timepicker": {},
+  "templating": { "list": [] },
+  "annotations": { "list": [] },
+  "panels": [
+    { "type": "row", "title": "Flow", "collapsed": false, "gridPos": { "h": 1, "w": 24, "x": 0, "y": 0 }, "id": 100, "panels": [] },
+    {
+      "id": 1, "type": "timeseries", "title": "Jobs per second: admitted, rejected, finished",
+      "description": "Admitted = 202s. Rejected = 429s by reason. Finished = attempts that succeeded.",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 1 },
+      "fieldConfig": { "defaults": { "unit": "reqps", "custom": { "fillOpacity": 10 } }, "overrides": [] },
+      "options": { "legend": { "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi" } },
+      "targets": [
+        { "refId": "A", "expr": "sum(rate(genqueue_jobs_admitted_total[$__rate_interval]))", "legendFormat": "admitted" },
+        { "refId": "B", "expr": "sum by (reason) (rate(genqueue_jobs_rejected_total[$__rate_interval]))", "legendFormat": "rejected: {{reason}}" },
+        { "refId": "C", "expr": "sum(rate(genqueue_job_run_seconds_count{outcome=\"succeeded\"}[$__rate_interval]))", "legendFormat": "succeeded" }
+      ]
+    },
+    {
+      "id": 2, "type": "timeseries", "title": "Queue depth by lane",
+      "description": "XLEN of gen:q:high and gen:q:low (waiting + running), read by the relay at scrape time.",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 6, "x": 12, "y": 1 },
+      "fieldConfig": { "defaults": { "unit": "short", "custom": { "fillOpacity": 10 } }, "overrides": [] },
+      "options": { "legend": { "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi" } },
+      "targets": [ { "refId": "A", "expr": "genqueue_queue_depth", "legendFormat": "{{lane}}" } ]
+    },
+    {
+      "id": 3, "type": "timeseries", "title": "Busy workers / outbox lag",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 6, "x": 18, "y": 1 },
+      "fieldConfig": {
+        "defaults": { "unit": "short", "custom": { "fillOpacity": 0 } },
+        "overrides": [ { "matcher": { "id": "byName", "options": "outbox lag" }, "properties": [ { "id": "unit", "value": "s" }, { "id": "custom.axisPlacement", "value": "right" } ] } ]
+      },
+      "options": { "legend": { "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi" } },
+      "targets": [
+        { "refId": "A", "expr": "sum(genqueue_workers_busy)", "legendFormat": "busy workers" },
+        { "refId": "B", "expr": "max(genqueue_outbox_lag_seconds)", "legendFormat": "outbox lag" }
+      ]
+    },
+
+    { "type": "row", "title": "Latency", "collapsed": false, "gridPos": { "h": 1, "w": 24, "x": 0, "y": 9 }, "id": 101, "panels": [] },
+    {
+      "id": 4, "type": "timeseries", "title": "Queue wait p50 / p95 by lane",
+      "description": "queued_at → claimed. Pro (high) should stay low while free (low) floods.",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 10 },
+      "fieldConfig": { "defaults": { "unit": "s", "custom": { "fillOpacity": 0 } }, "overrides": [] },
+      "options": { "legend": { "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi" } },
+      "targets": [
+        { "refId": "A", "expr": "histogram_quantile(0.95, sum by (le, lane) (rate(genqueue_job_wait_seconds_bucket[$__rate_interval])))", "legendFormat": "p95 {{lane}}" },
+        { "refId": "B", "expr": "histogram_quantile(0.5, sum by (le, lane) (rate(genqueue_job_wait_seconds_bucket[$__rate_interval])))", "legendFormat": "p50 {{lane}}" }
+      ]
+    },
+    {
+      "id": 5, "type": "timeseries", "title": "End-to-end p95 by lane (succeeded jobs)",
+      "description": "Submission → succeeded, retries included.",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 10 },
+      "fieldConfig": { "defaults": { "unit": "s", "custom": { "fillOpacity": 0 } }, "overrides": [] },
+      "options": { "legend": { "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi" } },
+      "targets": [
+        { "refId": "A", "expr": "histogram_quantile(0.95, sum by (le, lane) (rate(genqueue_job_e2e_seconds_bucket[$__rate_interval])))", "legendFormat": "p95 {{lane}}" }
+      ]
+    },
+    {
+      "id": 6, "type": "timeseries", "title": "Run time p95 by model",
+      "description": "One attempt: provider call + upload, succeeded attempts only.",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 10 },
+      "fieldConfig": { "defaults": { "unit": "s", "custom": { "fillOpacity": 0 } }, "overrides": [] },
+      "options": { "legend": { "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi" } },
+      "targets": [
+        { "refId": "A", "expr": "histogram_quantile(0.95, sum by (le, model) (rate(genqueue_job_run_seconds_bucket{outcome=\"succeeded\"}[$__rate_interval])))", "legendFormat": "{{model}}" }
+      ]
+    },
+    {
+      "id": 7, "type": "timeseries", "title": "API latency p95 by route",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 18 },
+      "fieldConfig": { "defaults": { "unit": "s", "custom": { "fillOpacity": 0 } }, "overrides": [] },
+      "options": { "legend": { "displayMode": "list", "placement": "right" }, "tooltip": { "mode": "multi" } },
+      "targets": [
+        { "refId": "A", "expr": "histogram_quantile(0.95, sum by (le, method, route) (rate(genqueue_http_request_duration_seconds_bucket{route!~\".*/events\"}[$__rate_interval])))", "legendFormat": "{{method}} {{route}}" }
+      ]
+    },
+
+    { "type": "row", "title": "Reliability and cost", "collapsed": false, "gridPos": { "h": 1, "w": 24, "x": 0, "y": 26 }, "id": 102, "panels": [] },
+    {
+      "id": 8, "type": "timeseries", "title": "Retries and dead-lettered jobs per second",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 27 },
+      "fieldConfig": { "defaults": { "unit": "reqps", "custom": { "fillOpacity": 10 } }, "overrides": [] },
+      "options": { "legend": { "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi" } },
+      "targets": [
+        { "refId": "A", "expr": "sum by (reason) (rate(genqueue_retries_total[$__rate_interval]))", "legendFormat": "retry: {{reason}}" },
+        { "refId": "B", "expr": "sum by (reason) (rate(genqueue_dlq_total[$__rate_interval]))", "legendFormat": "DLQ: {{reason}}" }
+      ]
+    },
+    {
+      "id": 9, "type": "timeseries", "title": "GPU seconds per second: useful vs wasted",
+      "description": "Wasted = GPU time of every attempt that didn't succeed (errors, timeouts, cancels, lost leases).",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 27 },
+      "fieldConfig": { "defaults": { "unit": "short", "custom": { "fillOpacity": 30, "stacking": { "mode": "normal" } } }, "overrides": [] },
+      "options": { "legend": { "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi" } },
+      "targets": [
+        { "refId": "A", "expr": "sum by (model) (rate(genqueue_gpu_seconds_total{outcome=\"succeeded\"}[$__rate_interval]))", "legendFormat": "useful {{model}}" },
+        { "refId": "B", "expr": "sum by (model) (rate(genqueue_gpu_seconds_total{outcome!=\"succeeded\"}[$__rate_interval]))", "legendFormat": "wasted {{model}}" }
+      ]
+    },
+    {
+      "id": 10, "type": "stat", "title": "Wasted GPU time (selected range)",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 4, "w": 4, "x": 16, "y": 27 },
+      "fieldConfig": { "defaults": { "unit": "percentunit", "decimals": 1 }, "overrides": [] },
+      "options": { "reduceOptions": { "calcs": ["lastNotNull"] }, "colorMode": "value", "graphMode": "none" },
+      "targets": [
+        { "refId": "A", "expr": "sum(increase(genqueue_gpu_seconds_total{outcome!=\"succeeded\"}[$__range])) / sum(increase(genqueue_gpu_seconds_total[$__range]))", "instant": true }
+      ]
+    },
+    {
+      "id": 11, "type": "stat", "title": "GPU-seconds by tier (selected range)",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 4, "w": 4, "x": 20, "y": 27 },
+      "fieldConfig": { "defaults": { "unit": "s", "decimals": 0 }, "overrides": [] },
+      "options": { "reduceOptions": { "calcs": ["lastNotNull"] }, "colorMode": "none", "graphMode": "none" },
+      "targets": [
+        { "refId": "A", "expr": "sum by (tenant_tier) (increase(genqueue_gpu_seconds_total[$__range]))", "instant": true, "legendFormat": "{{tenant_tier}}" }
+      ]
+    },
+    {
+      "id": 12, "type": "timeseries", "title": "Lost leases and reconciler re-enqueues",
+      "description": "Should be flat. A rise means workers are dying or stalling, or Redis lost messages.",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 4, "w": 8, "x": 16, "y": 31 },
+      "fieldConfig": { "defaults": { "unit": "short", "custom": { "fillOpacity": 0, "drawStyle": "bars" } }, "overrides": [] },
+      "options": { "legend": { "displayMode": "list", "placement": "right" }, "tooltip": { "mode": "multi" } },
+      "targets": [
+        { "refId": "A", "expr": "sum(increase(genqueue_lease_lost_total[1m]))", "legendFormat": "lease lost" },
+        { "refId": "B", "expr": "sum by (reason) (increase(genqueue_reconciler_reenqueued_total[1m]))", "legendFormat": "re-enqueued: {{reason}}" }
+      ]
+    }
+  ]
+}

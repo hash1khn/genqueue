@@ -24,7 +24,7 @@ Every binary is configured only through environment URLs (`DATABASE_URL`, `REDIS
 | Postgres | PostgreSQL 16 | Supabase, via the **session** pooler |
 | Redis | Redis 7, AOF on | Upstash (TLS, `rediss://`) |
 | Object storage | RustFS (added in M2; MinIO stopped publishing community images) | Cloudflare R2 (S3 API) |
-| Metrics, traces | Prometheus, Grafana, Jaeger (added in M4) | Grafana Cloud (OTLP) |
+| Metrics, traces | Prometheus (scrapes the binaries on the host), Grafana (provisioned dashboard `deploy/grafana/dashboards/genqueue.json`), Jaeger v2 (OTLP on `:4318`, in-memory) | Grafana Cloud (OTLP) |
 
 Tables live in a dedicated `genqueue` schema in every environment, not `public`. Supabase is the reason (see below), and using the same schema everywhere means migrations and queries don't change between environments.
 

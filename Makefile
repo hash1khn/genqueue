@@ -17,7 +17,7 @@ MIGRATE := go run ./cmd/migrate
 help: ## List targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-14s %s\n", $$1, $$2}'
 
-up: ## Start Postgres, Redis and RustFS (S3), wait until healthy
+up: ## Start Postgres, Redis, RustFS (S3), Prometheus, Grafana and Jaeger; wait until healthy
 	$(COMPOSE) up -d --wait
 
 down: ## Stop the stack (data is kept; add -v to the compose command to wipe it)

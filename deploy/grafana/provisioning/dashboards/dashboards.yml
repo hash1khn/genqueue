@@ -1,0 +1,9 @@
+# Loads every dashboard JSON in /var/lib/grafana/dashboards (deploy/grafana/dashboards).
+apiVersion: 1
+providers:
+  - name: genqueue
+    type: file
+    disableDeletion: true
+    allowUiUpdates: true # edit freely in the UI; export the JSON back into the repo to keep a change
+    options:
+      path: /var/lib/grafana/dashboards
