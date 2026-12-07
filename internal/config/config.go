@@ -40,6 +40,9 @@ type Config struct {
 	AutoclaimInterval time.Duration `env:"AUTOCLAIM_INTERVAL" envDefault:"15s"`
 	AutoclaimMinIdle  time.Duration `env:"AUTOCLAIM_MIN_IDLE" envDefault:"60s"`
 	ShutdownGrace     time.Duration `env:"WORKER_SHUTDOWN_GRACE" envDefault:"30s"`
+	// Prometheus scrapes the worker here. A second worker on the same machine
+	// needs its own port, e.g. WORKER_METRICS_ADDR=:9093.
+	WorkerMetricsAddr string `env:"WORKER_METRICS_ADDR" envDefault:":9091"`
 	// Mock provider knobs, so load tests can make it slower or flakier.
 	MockLatencyScale float64 `env:"MOCK_LATENCY_SCALE" envDefault:"1"`
 	MockFailureScale float64 `env:"MOCK_FAILURE_SCALE" envDefault:"1"`
@@ -49,6 +52,7 @@ type Config struct {
 	ReconcileInterval    time.Duration `env:"RECONCILE_INTERVAL"     envDefault:"30s"`
 	ReconcileQueuedAfter time.Duration `env:"RECONCILE_QUEUED_AFTER" envDefault:"15m"`
 	ReconcileLeaseAfter  time.Duration `env:"RECONCILE_LEASE_AFTER"  envDefault:"10m"`
+	RelayMetricsAddr     string        `env:"RELAY_METRICS_ADDR"     envDefault:":9092"`
 
 	// Object storage (S3 API): RustFS locally, R2 for the hosted demo.
 	S3Endpoint        string        `env:"S3_ENDPOINT"`

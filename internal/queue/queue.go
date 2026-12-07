@@ -247,6 +247,16 @@ func (q *Queue) DeleteDeadLetter(ctx context.Context, id string) error {
 	return nil
 }
 
+// Len is the number of entries in a lane's stream (XLEN). Workers XDEL a
+// message when they ack it, so this is the lane's backlog: waiting plus running.
+func (q *Queue) Len(ctx context.Context, lane string) (int64, error) {
+	n, err := q.rdb.XLen(ctx, StreamFor(lane)).Result()
+	if err != nil {
+		return 0, fmt.Errorf("xlen %s: %w", StreamFor(lane), err)
+	}
+	return n, nil
+}
+
 // DeadLetterCount is the number of entries on the DLQ stream.
 func (q *Queue) DeadLetterCount(ctx context.Context) (int64, error) {
 	n, err := q.rdb.XLen(ctx, StreamDead).Result()

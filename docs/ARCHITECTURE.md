@@ -516,7 +516,14 @@ The response says what happened: `{"replayed": [ids], "skipped": n, "remaining":
 | `genqueue_lease_lost_total` | counter | model |
 | `genqueue_reconciler_reenqueued_total` | counter | reason (lost_message, redis_restart, abandoned_lease) |
 
-Keep `tenant_id` **out** of labels to avoid cardinality blow-ups; use the tier instead.
+Keep `tenant_id` **out** of labels to avoid cardinality blow-ups; use the tier instead. The `route` label is the chi pattern (`/v1/generations/{id}`), never the raw path, for the same reason (`TestMetricsUseRoutePatterns`).
+
+Where they come from (all defined in `internal/telemetry/metrics.go`):
+- **API** (`GET /metrics` on `HTTP_ADDR`): HTTP latency, admitted and rejected jobs.
+- **Worker** (`WORKER_METRICS_ADDR`, default `:9091`): wait, run and end-to-end times, retries, DLQ, GPU seconds, busy workers, lost leases. Wait and age are computed by Postgres in the claim's `RETURNING` (`now() - queued_at`), so worker clocks don't matter. A job reclaimed from a dead worker has no wait sample: its `queued_at` predates its earlier attempt. End-to-end is observed for succeeded jobs only.
+- **Relay** (`RELAY_METRICS_ADDR`, default `:9092`): reconciler counts, plus queue depth (`XLEN`) and outbox lag, which are read when Prometheus scrapes instead of on a timer. With no scrape there are no extra Redis commands, which matters on a per-command-billed Redis. Only the relay reports them, since every process would see the same values.
+
+`genqueue_gpu_seconds_total` counts each attempt's GPU time once, matching `gpu_ms_total`: a claim (or the reconciler) that closes a dead worker's attempt adds its estimate under `outcome="lease_lost"`, and if that worker was only paused and reports later, it adds just the difference between its measurement and the estimate (`store.LostAttempt`). GPU time estimated by a `DELETE` of a dead worker's job is in Postgres but not in this counter.
 
 ### Tracing
 

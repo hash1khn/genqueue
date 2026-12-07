@@ -81,7 +81,9 @@ func (s *Store) Cancel(ctx context.Context, tenantID, id string, leaseTTL time.D
 	}
 
 	if closeLost {
-		if err := closeLostAttempt(ctx, tx, id, leaseTTL); err != nil {
+		// The estimate goes into gpu_ms_total; it isn't in the GPU-seconds
+		// metric, which counts what workers and the reconciler observe.
+		if _, err := closeLostAttempt(ctx, tx, id, leaseTTL); err != nil {
 			return 0, err
 		}
 	}

@@ -70,7 +70,7 @@ make migrate           # schema + two demo tenants (pro, free)
 make run               # api, relay and worker together; Ctrl-C stops all three
 ```
 
-Or run each binary in its own terminal: `make run-api`, `make run-relay`, `make run-worker`. Start more workers with a distinct `WORKER_ID` each. Outputs are stored in RustFS; its console is at http://localhost:9001 (`genqueue` / `genqueue-secret`).
+Or run each binary in its own terminal: `make run-api`, `make run-relay`, `make run-worker`. Start more workers with a distinct `WORKER_ID` and `WORKER_METRICS_ADDR` each (`WORKER_ID=w2 WORKER_METRICS_ADDR=:9093 make run-worker`). Prometheus metrics are on `:8080/metrics` (API), `:9091/metrics` (worker) and `:9092/metrics` (relay). Outputs are stored in RustFS; its console is at http://localhost:9001 (`genqueue` / `genqueue-secret`).
 
 Development and benchmarks run on the local stack. Configuration is env-only, so a hosted setup (Supabase, Upstash, Cloudflare R2) is a matter of changing `.env`; it is used only for a live demo. See [Hosted deployment](docs/ARCHITECTURE.md#hosted-deployment-m5). Run `make` to list the dev targets.
 

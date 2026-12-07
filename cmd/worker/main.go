@@ -17,6 +17,7 @@ import (
 	"github.com/hash1khn/genqueue/internal/provider"
 	"github.com/hash1khn/genqueue/internal/queue"
 	"github.com/hash1khn/genqueue/internal/storage"
+	"github.com/hash1khn/genqueue/internal/telemetry"
 	"github.com/hash1khn/genqueue/internal/worker"
 )
 
@@ -61,6 +62,10 @@ func run() error {
 	id := cfg.WorkerID
 	if id == "" {
 		id = "worker-" + uuid.NewString()[:8]
+	}
+
+	if err := telemetry.ServeMetrics(ctx, cfg.WorkerMetricsAddr, deps.Log); err != nil {
+		return err
 	}
 
 	pool := worker.New(worker.Config{

@@ -9,6 +9,7 @@ import (
 	"github.com/hash1khn/genqueue/internal/events"
 	"github.com/hash1khn/genqueue/internal/queue"
 	"github.com/hash1khn/genqueue/internal/store"
+	"github.com/hash1khn/genqueue/internal/telemetry"
 )
 
 // lockKey identifies the reconciler's Postgres advisory lock. Any constant
@@ -94,6 +95,11 @@ func (r *Reconciler) reconcile(ctx context.Context) error {
 	}
 	if n > 0 {
 		r.log.Warn("re-enqueued queued jobs with lost messages", "count", n)
+		reason := "lost_message"
+		if threshold == 0 {
+			reason = "redis_restart"
+		}
+		telemetry.ReconcilerReenqueued.WithLabelValues(reason).Add(float64(n))
 	}
 	if runID != "" {
 		r.runID = runID // only after the re-enqueue succeeded, so a failure is retried next cycle
@@ -106,8 +112,9 @@ func (r *Reconciler) reconcile(ctx context.Context) error {
 	}
 	for _, j := range recovered {
 		r.log.Warn("recovered abandoned job", "generation_id", j.ID, "status", j.Status)
+		observeRecovered(j)
 		if j.Status == store.StatusFailed {
-			if err := r.q.DeadLetter(ctx, j.ID, "lease_lost", j.LastError); err != nil {
+			if err := r.q.DeadLetter(ctx, j.ID, store.OutcomeLeaseLost, j.LastError); err != nil {
 				r.log.Error("dead-letter failed", "generation_id", j.ID, "err", err)
 			}
 		}
@@ -137,6 +144,20 @@ func (r *Reconciler) reconcile(ctx context.Context) error {
 		r.log.Warn("in-flight counter had drifted; reset from Postgres", "tenant_id", d.TenantID, "was", d.Was, "now", d.Now)
 	}
 	return nil
+}
+
+// observeRecovered counts a recovered job: its dead worker's estimated GPU
+// time as waste, and what became of it.
+func observeRecovered(j store.Recovered) {
+	telemetry.LeaseLost.WithLabelValues(j.Model).Inc()
+	telemetry.GPUSeconds.WithLabelValues(j.Model, telemetry.TierOfLane(j.Lane), store.OutcomeLeaseLost).
+		Add(float64(j.LostGPUMs) / 1000)
+	switch j.Status {
+	case store.StatusQueued:
+		telemetry.ReconcilerReenqueued.WithLabelValues("abandoned_lease").Inc()
+	case store.StatusFailed:
+		telemetry.DLQ.WithLabelValues(j.Model, store.OutcomeLeaseLost).Inc()
+	}
 }
 
 // publish announces what happened to a recovered job: done if it was failed

@@ -120,12 +120,29 @@ func (s *Store) RequeueStaleQueued(ctx context.Context, olderThan time.Duration)
 	return tag.RowsAffected(), nil
 }
 
+// OutboxLag is the age of the oldest outbox row that is due (available_at in
+// the past), or 0 if none is. A growing lag means the relay isn't keeping up
+// or isn't running. Rows scheduled for later (delayed retries) don't count.
+func (s *Store) OutboxLag(ctx context.Context) (time.Duration, error) {
+	var lagS float64
+	err := s.pool.QueryRow(ctx, `
+		SELECT COALESCE(extract(epoch FROM now() - min(available_at)), 0)
+		  FROM outbox WHERE available_at <= now()`).Scan(&lagS)
+	if err != nil {
+		return 0, fmt.Errorf("outbox lag: %w", err)
+	}
+	return seconds(lagS), nil
+}
+
 // Recovered is a job the reconciler moved out of an abandoned lease.
 type Recovered struct {
 	ID        string
 	TenantID  string
+	Model     string
+	Lane      string
 	Status    string // queued, failed or cancelled
 	LastError string
+	LostGPUMs int64 // estimated GPU time of the dead worker's attempt
 }
 
 // RecoverAbandoned handles running jobs whose lease expired more than
@@ -142,7 +159,7 @@ func (s *Store) RecoverAbandoned(ctx context.Context, expiredFor, leaseTTL time.
 	defer tx.Rollback(ctx) //nolint:errcheck
 
 	rows, err := tx.Query(ctx, `
-		SELECT id, tenant_id, attempts, max_attempts, cancel_requested
+		SELECT id, tenant_id, model, lane, attempts, max_attempts, cancel_requested
 		  FROM generations
 		 WHERE status = 'running'
 		   AND lease_expires_at < now() - $1::bigint * interval '1 millisecond'
@@ -152,13 +169,13 @@ func (s *Store) RecoverAbandoned(ctx context.Context, expiredFor, leaseTTL time.
 		return nil, fmt.Errorf("select abandoned: %w", err)
 	}
 	type abandoned struct {
-		id, tenantID string
+		id, tenantID, model, lane string
 		claimRow
 	}
 	var found []abandoned
 	for rows.Next() {
 		a := abandoned{claimRow: claimRow{Status: StatusRunning, LeaseExpired: true}}
-		if err := rows.Scan(&a.id, &a.tenantID, &a.Attempts, &a.MaxAttempts, &a.CancelRequested); err != nil {
+		if err := rows.Scan(&a.id, &a.tenantID, &a.model, &a.lane, &a.Attempts, &a.MaxAttempts, &a.CancelRequested); err != nil {
 			rows.Close()
 			return nil, fmt.Errorf("scan abandoned: %w", err)
 		}
@@ -170,22 +187,26 @@ func (s *Store) RecoverAbandoned(ctx context.Context, expiredFor, leaseTTL time.
 
 	var out []Recovered
 	for _, a := range found {
-		if err := closeLostAttempt(ctx, tx, a.id, leaseTTL); err != nil {
+		lost, err := closeLostAttempt(ctx, tx, a.id, leaseTTL)
+		if err != nil {
 			return nil, err
 		}
+		rec := Recovered{ID: a.id, TenantID: a.tenantID, Model: a.model, Lane: a.lane, LostGPUMs: lost}
 		action, _ := decideClaim(a.claimRow)
 		switch action {
 		case ClaimCancelled:
 			if err := setTerminal(ctx, tx, a.id, StatusCancelled, ""); err != nil {
 				return nil, err
 			}
-			out = append(out, Recovered{ID: a.id, TenantID: a.tenantID, Status: StatusCancelled})
+			rec.Status = StatusCancelled
+			out = append(out, rec)
 		case ClaimFailed:
 			const msg = "attempts exhausted (lease lost)"
 			if err := setTerminal(ctx, tx, a.id, StatusFailed, msg); err != nil {
 				return nil, err
 			}
-			out = append(out, Recovered{ID: a.id, TenantID: a.tenantID, Status: StatusFailed, LastError: msg})
+			rec.Status, rec.LastError = StatusFailed, msg
+			out = append(out, rec)
 		default: // ClaimRun: put it back in the queue
 			if _, err := tx.Exec(ctx, `
 				WITH requeued AS (
@@ -197,7 +218,8 @@ func (s *Store) RecoverAbandoned(ctx context.Context, expiredFor, leaseTTL time.
 				INSERT INTO outbox (generation_id, lane) SELECT id, lane FROM requeued`, a.id); err != nil {
 				return nil, fmt.Errorf("requeue abandoned: %w", err)
 			}
-			out = append(out, Recovered{ID: a.id, TenantID: a.tenantID, Status: StatusQueued})
+			rec.Status = StatusQueued
+			out = append(out, rec)
 		}
 	}
 

@@ -201,6 +201,10 @@ func TestReclaimAndFencing(t *testing.T) {
 	if st := state(t, s, g.ID); st.GPUMsTotal != a1.GPUMs {
 		t.Errorf("gpu_ms_total = %d, want the estimate %d", st.GPUMsTotal, a1.GPUMs)
 	}
+	// The claim reports the estimate it closed, for the GPU-seconds metric.
+	if job.LostGPUMs != a1.GPUMs || job.Waited != 0 {
+		t.Errorf("reclaim LostGPUMs = %d, Waited = %s; want %d and 0 (a reclaim wasn't waiting in the queue)", job.LostGPUMs, job.Waited, a1.GPUMs)
+	}
 
 	// w1 comes back and reports success after 45s of real GPU time.
 	err := s.Finish(ctx, Outcome{
@@ -209,6 +213,12 @@ func TestReclaimAndFencing(t *testing.T) {
 	})
 	if !errors.Is(err, ErrLeaseLost) {
 		t.Fatalf("stale Finish err = %v, want ErrLeaseLost", err)
+	}
+	// It says only the difference was added, and that w2's claim had already
+	// closed the attempt: metrics must not count this attempt a second time.
+	var lost *LeaseLostError
+	if !errors.As(err, &lost) || lost.Closed || lost.AddedGPUMs != 45_000-a1.GPUMs {
+		t.Errorf("stale Finish = %+v, want Closed=false, AddedGPUMs=%d", lost, 45_000-a1.GPUMs)
 	}
 	st := state(t, s, g.ID)
 	if st.Status != StatusRunning || deref(st.LeaseOwner) != "w2" {
@@ -234,6 +244,44 @@ func TestReclaimAndFencing(t *testing.T) {
 	}
 	if got.Status != StatusSucceeded || got.GPUMsTotal != 47_000 || got.WastedGPUMs != 45_000 {
 		t.Errorf("final: status %s, total %d, wasted %d; want succeeded, 47000, 45000", got.Status, got.GPUMsTotal, got.WastedGPUMs)
+	}
+}
+
+// The claim measures queue wait and age with Postgres's clock, for the
+// wait and end-to-end histograms.
+func TestClaimMeasuresWaitAndAge(t *testing.T) {
+	s, tn := newTestStore(t)
+	g := create(t, s, tn.ID, "k1")
+	exec(t, s, `UPDATE generations SET created_at = now() - interval '8 seconds',
+	                                   queued_at  = now() - interval '5 seconds' WHERE id = $1`, g.ID)
+
+	job := claim(t, s, g.ID, "w1", ClaimRun)
+	near := func(got, want time.Duration) bool { return got >= want && got < want+time.Second }
+	if !near(job.Waited, 5*time.Second) || !near(job.Age, 8*time.Second) || job.LostGPUMs != 0 {
+		t.Errorf("Waited = %s, Age = %s, LostGPUMs = %d; want ~5s, ~8s, 0", job.Waited, job.Age, job.LostGPUMs)
+	}
+	if job.Model == "" || job.Lane == "" {
+		t.Errorf("claimed job has no model or lane: %+v", job)
+	}
+}
+
+// Outbox lag is the age of the oldest due row; rows due later don't count.
+func TestOutboxLag(t *testing.T) {
+	s, tn := newTestStore(t)
+	ctx := context.Background()
+	exec(t, s, `DELETE FROM outbox`)
+	if lag, err := s.OutboxLag(ctx); err != nil || lag != 0 {
+		t.Fatalf("empty outbox lag = (%s, %v), want 0", lag, err)
+	}
+
+	g := create(t, s, tn.ID, "k1") // creates its outbox row
+	exec(t, s, `UPDATE outbox SET available_at = now() - interval '3 seconds' WHERE generation_id = $1`, g.ID)
+	later := create(t, s, tn.ID, "k2")
+	exec(t, s, `UPDATE outbox SET available_at = now() + interval '1 hour' WHERE generation_id = $1`, later.ID)
+
+	lag, err := s.OutboxLag(ctx)
+	if err != nil || lag < 3*time.Second || lag > 4*time.Second {
+		t.Errorf("lag = (%s, %v), want ~3s", lag, err)
 	}
 }
 

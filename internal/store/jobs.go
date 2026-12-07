@@ -86,9 +86,10 @@ func decideClaim(r claimRow) (action ClaimAction, closeLost bool) {
 	}
 }
 
-// ClaimedJob is what a worker needs to run a job it just claimed. ID and
-// TenantID are also set for ClaimFailed and ClaimCancelled, so the worker can
-// release the tenant's in-flight slot.
+// ClaimedJob is what a worker needs to run a job it just claimed. ID,
+// TenantID, Model, Lane and LostGPUMs are also set for ClaimFailed and
+// ClaimCancelled, so the worker can release the tenant's in-flight slot and
+// record metrics.
 type ClaimedJob struct {
 	ID          string
 	TenantID    string
@@ -98,7 +99,14 @@ type ClaimedJob struct {
 	Prompt      string
 	Params      json.RawMessage
 	Lane        string
+
+	Waited    time.Duration // how long it was queued before this claim; 0 when it was reclaimed from a dead worker
+	Age       time.Duration // time since it was created
+	LostGPUMs int64         // estimated GPU time of a dead worker's attempt this claim closed (lease_lost)
 }
+
+// seconds converts Postgres's extract(epoch ...) to a Duration.
+func seconds(s float64) time.Duration { return time.Duration(s * float64(time.Second)) }
 
 // ms converts a duration to milliseconds for SQL like `$2::bigint * interval '1 millisecond'`.
 func ms(d time.Duration) int64 { return d.Milliseconds() }
@@ -121,10 +129,10 @@ func (s *Store) Claim(ctx context.Context, id, workerID string, leaseTTL time.Du
 		job = ClaimedJob{ID: id}
 	)
 	err = tx.QueryRow(ctx, `
-		SELECT tenant_id, status, attempts, max_attempts, cancel_requested,
+		SELECT tenant_id, model, lane, status, attempts, max_attempts, cancel_requested,
 		       COALESCE(lease_expires_at < now(), false)
 		  FROM generations WHERE id = $1 FOR UPDATE`, id,
-	).Scan(&job.TenantID, &r.Status, &r.Attempts, &r.MaxAttempts, &r.CancelRequested, &r.LeaseExpired)
+	).Scan(&job.TenantID, &job.Model, &job.Lane, &r.Status, &r.Attempts, &r.MaxAttempts, &r.CancelRequested, &r.LeaseExpired)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ClaimStale, ClaimedJob{}, nil // a message for a job that doesn't exist
 	}
@@ -134,23 +142,33 @@ func (s *Store) Claim(ctx context.Context, id, workerID string, leaseTTL time.Du
 
 	action, closeLost := decideClaim(r)
 	if closeLost {
-		if err := closeLostAttempt(ctx, tx, id, leaseTTL); err != nil {
+		if job.LostGPUMs, err = closeLostAttempt(ctx, tx, id, leaseTTL); err != nil {
 			return 0, ClaimedJob{}, err
 		}
 	}
 
 	switch action {
 	case ClaimRun:
+		// Durations are measured by Postgres's clock, the same one that set
+		// queued_at and created_at. The UPDATE's RETURNING sees the new row, but
+		// queued_at and created_at aren't changed by it.
+		var waitedS, ageS float64
 		err = tx.QueryRow(ctx, `
 			UPDATE generations
 			   SET status = 'running', attempts = attempts + 1, lease_owner = $2,
 			       lease_expires_at = now() + $3::bigint * interval '1 millisecond',
 			       started_at = COALESCE(started_at, now())
 			 WHERE id = $1
-			RETURNING attempts, max_attempts, model, prompt, params, lane`, id, workerID, ms(leaseTTL),
-		).Scan(&job.Attempt, &job.MaxAttempts, &job.Model, &job.Prompt, &job.Params, &job.Lane)
+			RETURNING attempts, max_attempts, prompt, params,
+			          extract(epoch FROM now() - queued_at), extract(epoch FROM now() - created_at)`,
+			id, workerID, ms(leaseTTL),
+		).Scan(&job.Attempt, &job.MaxAttempts, &job.Prompt, &job.Params, &waitedS, &ageS)
 		if err != nil {
 			return 0, ClaimedJob{}, fmt.Errorf("claim: %w", err)
+		}
+		job.Age = seconds(ageS)
+		if r.Status == StatusQueued { // a reclaimed job's queued_at is from before its earlier attempt
+			job.Waited = seconds(waitedS)
 		}
 		// Written at claim time, so a worker that crashes mid-job still leaves a record.
 		if _, err := tx.Exec(ctx, `
@@ -177,9 +195,10 @@ func (s *Store) Claim(ctx context.Context, id, workerID string, leaseTTL time.Du
 // closeLostAttempt closes the open attempt a dead worker left behind. It never
 // reported how long it ran, so the GPU time is estimated up to its last
 // heartbeat (lease_expires_at − leaseTTL) and flagged gpu_ms_estimated. That
-// time is added to gpu_ms_total: GPU time lost to a crash still counts as waste.
-func closeLostAttempt(ctx context.Context, tx pgx.Tx, id string, leaseTTL time.Duration) error {
-	_, err := tx.Exec(ctx, `
+// time is added to gpu_ms_total: GPU time lost to a crash still counts as
+// waste. It returns that estimate (0 if there was no open attempt).
+func closeLostAttempt(ctx context.Context, tx pgx.Tx, id string, leaseTTL time.Duration) (lostGPUMs int64, err error) {
+	err = tx.QueryRow(ctx, `
 		WITH open_attempt AS (
 		  -- The last heartbeat was one lease length before the lease ran out.
 		  -- GREATEST guards against a worker that died before its first heartbeat.
@@ -202,11 +221,13 @@ func closeLostAttempt(ctx context.Context, tx pgx.Tx, id string, leaseTTL time.D
 		)
 		UPDATE generations
 		   SET gpu_ms_total = gpu_ms_total + COALESCE((SELECT gpu_ms FROM closed), 0)
-		 WHERE id = $1`, id, ms(leaseTTL))
+		 WHERE id = $1
+		RETURNING COALESCE((SELECT gpu_ms FROM closed), 0)`, id, ms(leaseTTL),
+	).Scan(&lostGPUMs)
 	if err != nil {
-		return fmt.Errorf("close lost attempt: %w", err)
+		return 0, fmt.Errorf("close lost attempt: %w", err)
 	}
-	return nil
+	return lostGPUMs, nil
 }
 
 // setTerminal moves a job to failed or cancelled and clears its lease.
@@ -256,7 +277,7 @@ type Outcome struct {
 // Finish records an attempt's outcome. The job update is fenced: it only
 // applies while this worker still owns the lease. If it doesn't, nothing about
 // the job changes, the attempt is recorded as lease_lost with its measured GPU
-// time, and Finish returns ErrLeaseLost.
+// time, and Finish returns a *LeaseLostError (which matches ErrLeaseLost).
 func (s *Store) Finish(ctx context.Context, o Outcome) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -279,10 +300,11 @@ func (s *Store) Finish(ctx context.Context, o Outcome) error {
 	).Scan(&lane)
 	if errors.Is(err, pgx.ErrNoRows) {
 		tx.Rollback(ctx) //nolint:errcheck
-		if err := s.RecordLeaseLost(ctx, o); err != nil {
+		lost, err := s.RecordLeaseLost(ctx, o)
+		if err != nil {
 			return err
 		}
-		return ErrLeaseLost
+		return &LeaseLostError{lost}
 	}
 	if err != nil {
 		return fmt.Errorf("update generation: %w", err)
@@ -312,21 +334,35 @@ func (s *Store) Finish(ctx context.Context, o Outcome) error {
 	return nil
 }
 
+// LostAttempt is what RecordLeaseLost changed, so the worker's metrics count
+// each attempt's GPU time once, the same as gpu_ms_total does.
+type LostAttempt struct {
+	AddedGPUMs int64 // added to gpu_ms_total: the measured time, or measured − the estimate it replaced
+	Closed     bool  // this call closed the attempt; false if the new owner had already closed it
+}
+
+// LeaseLostError is Finish's error when the fence rejected the write. It
+// carries what RecordLeaseLost changed; errors.Is(err, ErrLeaseLost) matches it.
+type LeaseLostError struct{ LostAttempt }
+
+func (e *LeaseLostError) Error() string        { return ErrLeaseLost.Error() }
+func (e *LeaseLostError) Is(target error) bool { return target == ErrLeaseLost }
+
 // RecordLeaseLost records an attempt that ended after its worker lost the
 // lease: either Finish was fenced out, or the heartbeat found the lease gone.
 // The worker's measured GPU time is better than the estimate the new owner
 // may have written, so it replaces it. The job itself is not touched.
-func (s *Store) RecordLeaseLost(ctx context.Context, o Outcome) error {
+func (s *Store) RecordLeaseLost(ctx context.Context, o Outcome) (LostAttempt, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return fmt.Errorf("begin: %w", err)
+		return LostAttempt{}, fmt.Errorf("begin: %w", err)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck
 
 	// Lock the job row before the attempt row: the same order Claim uses, so the
 	// two can never deadlock waiting for each other.
 	if _, err := tx.Exec(ctx, `SELECT 1 FROM generations WHERE id = $1 FOR UPDATE`, o.GenerationID); err != nil {
-		return fmt.Errorf("lock generation: %w", err)
+		return LostAttempt{}, fmt.Errorf("lock generation: %w", err)
 	}
 
 	var (
@@ -339,17 +375,17 @@ func (s *Store) RecordLeaseLost(ctx context.Context, o Outcome) error {
 		 WHERE generation_id = $1 AND attempt = $2 FOR UPDATE`, o.GenerationID, o.Attempt,
 	).Scan(&outcome, &prevGPUMs, &estimated)
 	if err != nil {
-		return fmt.Errorf("read attempt: %w", err)
+		return LostAttempt{}, fmt.Errorf("read attempt: %w", err)
 	}
 
-	var delta int64
+	var res LostAttempt
 	switch {
 	case outcome == nil: // nobody closed it yet
-		delta = o.GPUMs
+		res = LostAttempt{AddedGPUMs: o.GPUMs, Closed: true}
 	case *outcome == OutcomeLeaseLost && estimated: // closed with an estimate: replace it
-		delta = o.GPUMs - prevGPUMs
+		res = LostAttempt{AddedGPUMs: o.GPUMs - prevGPUMs}
 	default:
-		return nil // already closed with real numbers
+		return LostAttempt{}, nil // already closed with real numbers
 	}
 
 	if _, err := tx.Exec(ctx, `
@@ -358,12 +394,15 @@ func (s *Store) RecordLeaseLost(ctx context.Context, o Outcome) error {
 		       gpu_ms = $3, gpu_ms_estimated = false,
 		       error = COALESCE(error, 'lease lost before the result was recorded')
 		 WHERE generation_id = $1 AND attempt = $2`, o.GenerationID, o.Attempt, o.GPUMs); err != nil {
-		return fmt.Errorf("record lost attempt: %w", err)
+		return LostAttempt{}, fmt.Errorf("record lost attempt: %w", err)
 	}
 	if _, err := tx.Exec(ctx,
-		`UPDATE generations SET gpu_ms_total = gpu_ms_total + $2 WHERE id = $1`, o.GenerationID, delta,
+		`UPDATE generations SET gpu_ms_total = gpu_ms_total + $2 WHERE id = $1`, o.GenerationID, res.AddedGPUMs,
 	); err != nil {
-		return fmt.Errorf("adjust gpu_ms_total: %w", err)
+		return LostAttempt{}, fmt.Errorf("adjust gpu_ms_total: %w", err)
 	}
-	return tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return LostAttempt{}, fmt.Errorf("commit lost attempt: %w", err)
+	}
+	return res, nil
 }

@@ -16,6 +16,7 @@ import (
 	"github.com/hash1khn/genqueue/internal/provider"
 	"github.com/hash1khn/genqueue/internal/queue"
 	"github.com/hash1khn/genqueue/internal/store"
+	"github.com/hash1khn/genqueue/internal/telemetry"
 )
 
 // Causes attached to a job's context when the heartbeat stops it, so the
@@ -50,6 +51,11 @@ func (p *Pool) handle(ctx context.Context, m queue.Message) {
 		log.Error("claim failed", "err", err)
 		return
 	}
+	if job.LostGPUMs > 0 { // this claim closed a dead worker's attempt: its GPU time was wasted
+		telemetry.GPUSeconds.WithLabelValues(job.Model, telemetry.TierOfLane(job.Lane), store.OutcomeLeaseLost).
+			Add(float64(job.LostGPUMs) / 1000)
+		telemetry.LeaseLost.WithLabelValues(job.Model).Inc()
+	}
 
 	switch action {
 	case store.ClaimRun:
@@ -64,7 +70,8 @@ func (p *Pool) handle(ctx context.Context, m queue.Message) {
 	case store.ClaimFailed:
 		const lastError = "attempts exhausted (lease lost)"
 		log.Warn("dead worker's job has no attempts left: failed")
-		p.deadLetter(ctx, log, m.GenerationID, "lease_lost", lastError)
+		p.deadLetter(ctx, log, m.GenerationID, store.OutcomeLeaseLost, lastError)
+		telemetry.DLQ.WithLabelValues(job.Model, store.OutcomeLeaseLost).Inc()
 		p.ack(ctx, log, m)
 		p.release(ctx, log, job.TenantID)
 		p.publish(ctx, log, m.GenerationID, events.Done(store.StatusFailed, lastError))
@@ -126,6 +133,12 @@ func (p *Pool) run(ctx, jobCtx context.Context, cancelJob context.CancelCauseFun
 	log = log.With("attempt", job.Attempt, "model", job.Model)
 	log.Info("job started")
 	p.publish(ctx, log, job.ID, events.Status(store.StatusRunning, job.Attempt, ""))
+	began := time.Now()
+	telemetry.WorkersBusy.Inc()
+	defer telemetry.WorkersBusy.Dec()
+	if job.Waited > 0 {
+		telemetry.JobWait.WithLabelValues(job.Lane).Observe(job.Waited.Seconds())
+	}
 
 	timeout := time.Minute
 	if model, ok := models.Lookup(job.Model); ok {
@@ -179,9 +192,11 @@ func (p *Pool) run(ctx, jobCtx context.Context, cancelJob context.CancelCauseFun
 	if errors.Is(cause, errLeaseLost) {
 		// Another worker owns the job now. Don't ack, don't touch the job; just
 		// record our measured GPU time on our attempt.
-		if err := p.db.RecordLeaseLost(ctx, o); err != nil {
+		lost, err := p.db.RecordLeaseLost(ctx, o)
+		if err != nil {
 			log.Error("record lease lost", "err", err)
 		}
+		observeLeaseLost(job, lost, time.Since(began))
 		log.Warn("lease lost mid-job; result discarded")
 		return
 	}
@@ -200,7 +215,9 @@ func (p *Pool) run(ctx, jobCtx context.Context, cancelJob context.CancelCauseFun
 	}
 
 	if err := p.db.Finish(ctx, o); err != nil {
-		if errors.Is(err, store.ErrLeaseLost) {
+		var lost *store.LeaseLostError
+		if errors.As(err, &lost) {
+			observeLeaseLost(job, lost.LostAttempt, time.Since(began))
 			log.Warn("lease lost before the result was saved; result discarded (fenced)")
 			return
 		}
@@ -221,6 +238,18 @@ func (p *Pool) run(ctx, jobCtx context.Context, cancelJob context.CancelCauseFun
 	}
 	p.publish(ctx, log, job.ID, outcomeEvent(o))
 
+	observeAttempt(job, o.Outcome, gpu, time.Since(began))
+	switch o.Status {
+	case store.StatusRetryScheduled:
+		telemetry.Retries.WithLabelValues(job.Model, o.Outcome).Inc()
+	case store.StatusFailed:
+		telemetry.DLQ.WithLabelValues(job.Model, o.Outcome).Inc()
+	case store.StatusSucceeded:
+		// Age was measured by Postgres at the claim; the rest by this process's
+		// monotonic clock, so neither machine's wall clock matters.
+		telemetry.JobE2E.WithLabelValues(job.Lane, job.Model).Observe((job.Age + time.Since(began)).Seconds())
+	}
+
 	attrs := []any{"status", o.Status, "gpu_ms", o.GPUMs}
 	if o.Error != "" {
 		attrs = append(attrs, "err", o.Error)
@@ -229,6 +258,28 @@ func (p *Pool) run(ctx, jobCtx context.Context, cancelJob context.CancelCauseFun
 		attrs = append(attrs, "retry_in", o.RetryAfter.Round(time.Millisecond).String())
 	}
 	log.Info("job finished", attrs...)
+}
+
+// observeAttempt records one finished attempt: its run time, and its GPU time
+// under its outcome (anything but succeeded is wasted GPU time).
+func observeAttempt(job store.ClaimedJob, outcome string, gpu, ran time.Duration) {
+	telemetry.JobRun.WithLabelValues(job.Model, outcome).Observe(ran.Seconds())
+	telemetry.GPUSeconds.WithLabelValues(job.Model, telemetry.TierOfLane(job.Lane), outcome).Add(gpu.Seconds())
+}
+
+// observeLeaseLost records an attempt this worker lost the lease on. The new
+// owner's claim may already have counted it, with an estimate of its GPU
+// time; lost says what this worker's record added on top, so each attempt is
+// counted once, exactly as in gpu_ms_total.
+func observeLeaseLost(job store.ClaimedJob, lost store.LostAttempt, ran time.Duration) {
+	telemetry.JobRun.WithLabelValues(job.Model, store.OutcomeLeaseLost).Observe(ran.Seconds())
+	if lost.AddedGPUMs > 0 { // a counter can't go down; a measurement just under the estimate is dropped
+		telemetry.GPUSeconds.WithLabelValues(job.Model, telemetry.TierOfLane(job.Lane), store.OutcomeLeaseLost).
+			Add(float64(lost.AddedGPUMs) / 1000)
+	}
+	if lost.Closed {
+		telemetry.LeaseLost.WithLabelValues(job.Model).Inc()
+	}
 }
 
 // retryOrFail schedules a retry if the job has attempts left, else fails it.

@@ -9,11 +9,14 @@ import (
 	"sync"
 	"syscall"
 
+	"github.com/prometheus/client_golang/prometheus"
+
 	"github.com/hash1khn/genqueue/internal/admission"
 	"github.com/hash1khn/genqueue/internal/bootstrap"
 	"github.com/hash1khn/genqueue/internal/events"
 	"github.com/hash1khn/genqueue/internal/outbox"
 	"github.com/hash1khn/genqueue/internal/queue"
+	"github.com/hash1khn/genqueue/internal/telemetry"
 )
 
 func main() {
@@ -36,6 +39,13 @@ func run() error {
 
 	q := queue.New(deps.Redis)
 	if err := q.EnsureGroups(ctx); err != nil {
+		return err
+	}
+
+	// Queue depth and outbox lag are read when Prometheus scrapes. Only the
+	// relay reports them: every process would see the same values.
+	prometheus.MustRegister(telemetry.StateCollector{Depth: q.Len, Lag: deps.DB.OutboxLag, Log: log})
+	if err := telemetry.ServeMetrics(ctx, cfg.RelayMetricsAddr, log); err != nil {
 		return err
 	}
 
