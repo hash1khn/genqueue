@@ -23,6 +23,7 @@ type Deps struct {
 	Outputs      OutputSigner    // optional; without it output_url stays null
 	OutputURLTTL time.Duration   // how long a presigned output link works
 	Cancels      CancelPublisher // optional; without it running jobs stop at their next heartbeat
+	RateLimiter  RateLimiter     // optional; without it submissions aren't rate limited
 	LeaseTTL     time.Duration   // the workers' lease length, to estimate a dead worker's GPU time on cancel
 }
 
@@ -31,7 +32,7 @@ func NewRouter(d Deps) http.Handler {
 	h := &health{checks: d.Checks, timeout: 2 * time.Second, log: d.Logger}
 	g := &generations{
 		store: d.Generations, outputs: d.Outputs, urlTTL: d.OutputURLTTL,
-		cancels: d.Cancels, leaseTTL: d.LeaseTTL, log: d.Logger,
+		cancels: d.Cancels, limiter: d.RateLimiter, leaseTTL: d.LeaseTTL, log: d.Logger,
 	}
 
 	r := chi.NewRouter()

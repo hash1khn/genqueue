@@ -104,7 +104,8 @@ func (f *fakeStore) setStatus(id, status string) {
 }
 
 // testServer builds the real router with the fake store and two known keys.
-func testServer(t *testing.T) (http.Handler, *fakeStore) {
+// opts can change the Deps first, e.g. to add a rate limiter.
+func testServer(t *testing.T, opts ...func(*Deps)) (http.Handler, *fakeStore) {
 	t.Helper()
 	tenants := map[string]store.Tenant{
 		string(auth.HashKey("pro-key")):  {ID: "tenant-pro", Tier: store.TierPro},
@@ -117,13 +118,16 @@ func testServer(t *testing.T) (http.Handler, *fakeStore) {
 		return store.Tenant{}, store.ErrNotFound
 	}
 	fs := newFakeStore()
-	router := NewRouter(Deps{
+	d := Deps{
 		Logger:      slog.New(slog.DiscardHandler),
 		Auth:        auth.New(lookup, 0),
 		Generations: fs,
 		Cancels:     fs,
-	})
-	return router, fs
+	}
+	for _, o := range opts {
+		o(&d)
+	}
+	return NewRouter(d), fs
 }
 
 // do sends one request and returns the recorder.

@@ -3,6 +3,7 @@ package api
 import (
 	"log/slog"
 	"net/http"
+	"strconv"
 )
 
 // Error codes are part of the API contract: clients switch on them, so they
@@ -14,6 +15,7 @@ const (
 	codeNotFound             = "not_found"
 	codeIdempotencyKeyReused = "idempotency_key_reused"
 	codeAlreadyTerminal      = "already_terminal"
+	codeRateLimited          = "rate_limited"
 	codeInternal             = "internal_error"
 )
 
@@ -24,12 +26,21 @@ type errorBody struct {
 type errorDetail struct {
 	Code        string `json:"code"`
 	Message     string `json:"message"`
-	RetryAfterS int    `json:"retry_after_s,omitempty"` // omitted when 0; used by 429s in M3
+	RetryAfterS int    `json:"retry_after_s,omitempty"` // omitted when 0; set on 429s
 }
 
 // writeError sends the standard error shape: {"error": {"code": ..., "message": ...}}.
 func writeError(w http.ResponseWriter, status int, code, message string) {
 	writeJSON(w, status, errorBody{Error: errorDetail{Code: code, Message: message}})
+}
+
+// writeRetryLater sends a 429 with the wait in both places clients look: the
+// standard Retry-After header (whole seconds) and retry_after_s in the body.
+func writeRetryLater(w http.ResponseWriter, code string, retryAfterS int, message string) {
+	w.Header().Set("Retry-After", strconv.Itoa(retryAfterS))
+	writeJSON(w, http.StatusTooManyRequests, errorBody{Error: errorDetail{
+		Code: code, Message: message, RetryAfterS: retryAfterS,
+	}})
 }
 
 // internalError logs the real cause and sends the client a generic 500. The

@@ -19,6 +19,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/hash1khn/genqueue/internal/models"
+	"github.com/hash1khn/genqueue/internal/ratelimit"
 	"github.com/hash1khn/genqueue/internal/store"
 )
 
@@ -50,6 +51,11 @@ type OutputSigner interface {
 	PresignGet(ctx context.Context, key string, ttl time.Duration) (string, error)
 }
 
+// RateLimiter takes a token from a tenant's bucket. *ratelimit.Limiter implements it.
+type RateLimiter interface {
+	Allow(ctx context.Context, tenantID string, lim ratelimit.Limit) (ratelimit.Decision, error)
+}
+
 // CancelPublisher tells workers to stop a running job (PUBLISH gen:cancel).
 // *queue.Queue implements it.
 type CancelPublisher interface {
@@ -61,6 +67,7 @@ type generations struct {
 	outputs  OutputSigner // nil: output_url is always null
 	urlTTL   time.Duration
 	cancels  CancelPublisher // nil: running jobs stop at their worker's next heartbeat
+	limiter  RateLimiter     // nil: no rate limit
 	leaseTTL time.Duration
 	log      *slog.Logger
 }
@@ -271,7 +278,13 @@ func (h *generations) create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// M3: rate limiting and admission control go here, before any write.
+	// After the replay check on purpose: a client retrying a request it
+	// already made gets its answer without spending a token.
+	if !h.allow(w, r, tenant) {
+		return
+	}
+
+	// M3: admission control goes here, before any write.
 
 	g, created, err := h.store.CreateGeneration(r.Context(), store.NewGeneration{
 		TenantID:       tenant.ID,
@@ -293,6 +306,30 @@ func (h *generations) create(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Location", generationsPathPrefix+g.ID)
 	writeJSON(w, http.StatusAccepted, toCreateResponse(g))
+}
+
+// allow applies the tenant's rate limit. It writes the 429 itself and reports
+// whether the request may continue.
+//
+// If Redis can't be reached it lets the request through (fails open). The
+// limit protects capacity; it isn't needed for correctness, and the outbox
+// lets the API keep accepting jobs while Redis is down. Refusing every request
+// because the limiter is unavailable would turn a Redis blip into an outage.
+func (h *generations) allow(w http.ResponseWriter, r *http.Request, tenant store.Tenant) bool {
+	if h.limiter == nil {
+		return true
+	}
+	d, err := h.limiter.Allow(r.Context(), tenant.ID, ratelimit.ForTenant(tenant.RateLimitPerMin))
+	if err != nil {
+		h.log.WarnContext(r.Context(), "rate limiter unavailable; allowing request", "tenant_id", tenant.ID, "err", err)
+		return true
+	}
+	if !d.Allowed {
+		writeRetryLater(w, codeRateLimited, d.RetryAfterSeconds(),
+			fmt.Sprintf("rate limit of %d requests per minute exceeded", tenant.RateLimitPerMin))
+		return false
+	}
+	return true
 }
 
 // replay answers a request whose idempotency key was already used: the

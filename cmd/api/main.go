@@ -16,6 +16,7 @@ import (
 	"github.com/hash1khn/genqueue/internal/auth"
 	"github.com/hash1khn/genqueue/internal/bootstrap"
 	"github.com/hash1khn/genqueue/internal/queue"
+	"github.com/hash1khn/genqueue/internal/ratelimit"
 	"github.com/hash1khn/genqueue/internal/storage"
 )
 
@@ -65,6 +66,7 @@ func run() error {
 			Outputs:      outputs,
 			OutputURLTTL: cfg.OutputURLTTL,
 			Cancels:      queue.New(rdb), // DELETE signals running workers through gen:cancel
+			RateLimiter:  ratelimit.New(rdb),
 			LeaseTTL:     cfg.LeaseTTL,
 		}),
 		ReadHeaderTimeout: 5 * time.Second, // stops clients that open connections and send headers slowly
