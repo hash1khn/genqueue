@@ -23,3 +23,29 @@ func (s *Store) CountInFlight(ctx context.Context, tenantID string) (int, error)
 	}
 	return n, nil
 }
+
+// InFlightCounts is CountInFlight for every tenant with at least one job in
+// flight, for the reconciler's counter resync. A tenant missing from the map
+// has none.
+func (s *Store) InFlightCounts(ctx context.Context) (map[string]int, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT tenant_id, count(*) FROM generations
+		 WHERE status IN `+inFlightStatuses+`
+		 GROUP BY tenant_id`)
+	if err != nil {
+		return nil, fmt.Errorf("count in-flight jobs: %w", err)
+	}
+	defer rows.Close()
+	counts := map[string]int{}
+	for rows.Next() {
+		var (
+			tenant string
+			n      int
+		)
+		if err := rows.Scan(&tenant, &n); err != nil {
+			return nil, fmt.Errorf("scan in-flight count: %w", err)
+		}
+		counts[tenant] = n
+	}
+	return counts, rows.Err()
+}

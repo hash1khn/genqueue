@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"math"
 	"strconv"
+	"strings"
 
 	"github.com/redis/go-redis/v9"
 
@@ -102,6 +103,80 @@ func (a *Admission) Release(ctx context.Context, tenantID string) error {
 		return fmt.Errorf("release in-flight slot: %w", err)
 	}
 	return nil
+}
+
+// Drift is a counter Resync found wrong.
+type Drift struct {
+	TenantID string
+	Was, Now int // Redis's count before, Postgres's count it was set to
+}
+
+// Resync sets every tenant's in-flight counter to the authoritative count from
+// Postgres (counts: tenant → jobs in flight; a tenant missing has none) and
+// reports the counters that were wrong.
+//
+// The counter drifts when something dies between a Postgres commit and the
+// Redis call that should follow it (an API crash after Acquire, a worker
+// crash after Finish), or when Redis loses recent writes. Resync bounds the
+// damage to one reconciler interval.
+//
+// It isn't atomic with admissions: a job admitted between the Postgres count
+// and the SET is missing from the new value until the next resync. That's
+// accepted; the alternative would be making every admission wait on Postgres.
+func (a *Admission) Resync(ctx context.Context, counts map[string]int) ([]Drift, error) {
+	// Every tenant that has a counter or should have one.
+	tenants := map[string]bool{}
+	for id := range counts {
+		tenants[id] = true
+	}
+	// SCAN, not KEYS: it walks the keyspace in pages instead of blocking Redis.
+	iter := a.rdb.Scan(ctx, 0, InFlightKey("*"), 500).Iterator()
+	for key := range iter.Vals(ctx) { // a range-over-func iterator (Go 1.23+)
+		tenants[strings.TrimPrefix(key, InFlightKey(""))] = true
+	}
+	if err := iter.Err(); err != nil {
+		return nil, fmt.Errorf("scan in-flight counters: %w", err)
+	}
+	if len(tenants) == 0 {
+		return nil, nil
+	}
+
+	ids := make([]string, 0, len(tenants))
+	keys := make([]string, 0, len(tenants))
+	for id := range tenants {
+		ids = append(ids, id)
+		keys = append(keys, InFlightKey(id))
+	}
+	current, err := a.rdb.MGet(ctx, keys...).Result()
+	if err != nil {
+		return nil, fmt.Errorf("read in-flight counters: %w", err)
+	}
+
+	var drifts []Drift
+	pipe := a.rdb.Pipeline()
+	for i, id := range ids {
+		was := 0
+		if s, ok := current[i].(string); ok {
+			was, _ = strconv.Atoi(s)
+		}
+		want := counts[id]
+		if was == want {
+			continue
+		}
+		drifts = append(drifts, Drift{TenantID: id, Was: was, Now: want})
+		if want == 0 {
+			pipe.Del(ctx, keys[i]) // a missing key reads as 0
+		} else {
+			pipe.Set(ctx, keys[i], want, 0)
+		}
+	}
+	if len(drifts) == 0 {
+		return nil, nil
+	}
+	if _, err := pipe.Exec(ctx); err != nil {
+		return nil, fmt.Errorf("write in-flight counters: %w", err)
+	}
+	return drifts, nil
 }
 
 func throughputKey(lane string) string { return "tput:" + lane }

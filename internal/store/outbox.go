@@ -111,6 +111,7 @@ func (s *Store) RequeueStaleQueued(ctx context.Context, olderThan time.Duration)
 // Recovered is a job the reconciler moved out of an abandoned lease.
 type Recovered struct {
 	ID        string
+	TenantID  string
 	Status    string // queued, failed or cancelled
 	LastError string
 }
@@ -129,7 +130,7 @@ func (s *Store) RecoverAbandoned(ctx context.Context, expiredFor, leaseTTL time.
 	defer tx.Rollback(ctx) //nolint:errcheck
 
 	rows, err := tx.Query(ctx, `
-		SELECT id, attempts, max_attempts, cancel_requested
+		SELECT id, tenant_id, attempts, max_attempts, cancel_requested
 		  FROM generations
 		 WHERE status = 'running'
 		   AND lease_expires_at < now() - $1::bigint * interval '1 millisecond'
@@ -139,13 +140,13 @@ func (s *Store) RecoverAbandoned(ctx context.Context, expiredFor, leaseTTL time.
 		return nil, fmt.Errorf("select abandoned: %w", err)
 	}
 	type abandoned struct {
-		id string
+		id, tenantID string
 		claimRow
 	}
 	var found []abandoned
 	for rows.Next() {
 		a := abandoned{claimRow: claimRow{Status: StatusRunning, LeaseExpired: true}}
-		if err := rows.Scan(&a.id, &a.Attempts, &a.MaxAttempts, &a.CancelRequested); err != nil {
+		if err := rows.Scan(&a.id, &a.tenantID, &a.Attempts, &a.MaxAttempts, &a.CancelRequested); err != nil {
 			rows.Close()
 			return nil, fmt.Errorf("scan abandoned: %w", err)
 		}
@@ -166,13 +167,13 @@ func (s *Store) RecoverAbandoned(ctx context.Context, expiredFor, leaseTTL time.
 			if err := setTerminal(ctx, tx, a.id, StatusCancelled, ""); err != nil {
 				return nil, err
 			}
-			out = append(out, Recovered{ID: a.id, Status: StatusCancelled})
+			out = append(out, Recovered{ID: a.id, TenantID: a.tenantID, Status: StatusCancelled})
 		case ClaimFailed:
 			const msg = "attempts exhausted (lease lost)"
 			if err := setTerminal(ctx, tx, a.id, StatusFailed, msg); err != nil {
 				return nil, err
 			}
-			out = append(out, Recovered{ID: a.id, Status: StatusFailed, LastError: msg})
+			out = append(out, Recovered{ID: a.id, TenantID: a.tenantID, Status: StatusFailed, LastError: msg})
 		default: // ClaimRun: put it back in the queue
 			if _, err := tx.Exec(ctx, `
 				WITH requeued AS (
@@ -184,7 +185,7 @@ func (s *Store) RecoverAbandoned(ctx context.Context, expiredFor, leaseTTL time.
 				INSERT INTO outbox (generation_id, lane) SELECT id, lane FROM requeued`, a.id); err != nil {
 				return nil, fmt.Errorf("requeue abandoned: %w", err)
 			}
-			out = append(out, Recovered{ID: a.id, Status: StatusQueued})
+			out = append(out, Recovered{ID: a.id, TenantID: a.tenantID, Status: StatusQueued})
 		}
 	}
 

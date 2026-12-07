@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/hash1khn/genqueue/internal/admission"
 	"github.com/hash1khn/genqueue/internal/queue"
 	"github.com/hash1khn/genqueue/internal/store"
 )
@@ -26,18 +27,26 @@ type ReconcilerConfig struct {
 	LeaseTTL   time.Duration
 }
 
+// InFlight is the admission state the reconciler repairs. *admission.Admission
+// implements it.
+type InFlight interface {
+	Release(ctx context.Context, tenantID string) error
+	Resync(ctx context.Context, counts map[string]int) ([]admission.Drift, error)
+}
+
 // Reconciler repairs state that Redis lost. Postgres is the source of truth,
 // so anything missing from Redis can be rebuilt from it.
 type Reconciler struct {
-	db    *store.Store
-	q     *queue.Queue
-	log   *slog.Logger
-	cfg   ReconcilerConfig
-	runID string // last seen Redis run_id; a change means Redis restarted
+	db       *store.Store
+	q        *queue.Queue
+	inflight InFlight // nil: no counters to repair
+	log      *slog.Logger
+	cfg      ReconcilerConfig
+	runID    string // last seen Redis run_id; a change means Redis restarted
 }
 
-func NewReconciler(db *store.Store, q *queue.Queue, log *slog.Logger, cfg ReconcilerConfig) *Reconciler {
-	return &Reconciler{db: db, q: q, log: log.With("component", "reconciler"), cfg: cfg}
+func NewReconciler(db *store.Store, q *queue.Queue, inflight InFlight, log *slog.Logger, cfg ReconcilerConfig) *Reconciler {
+	return &Reconciler{db: db, q: q, inflight: inflight, log: log.With("component", "reconciler"), cfg: cfg}
 }
 
 // Run reconciles once at startup and then every Interval until ctx is cancelled.
@@ -95,8 +104,29 @@ func (r *Reconciler) reconcile(ctx context.Context) error {
 				r.log.Error("dead-letter failed", "generation_id", j.ID, "err", err)
 			}
 		}
+		if j.Status != store.StatusQueued && r.inflight != nil { // finished for good: free its slot
+			if err := r.inflight.Release(ctx, j.TenantID); err != nil {
+				r.log.Warn("release in-flight slot", "generation_id", j.ID, "err", err)
+			}
+		}
 	}
 
-	// 3. In-flight counter resync arrives with the counter itself, in M3.
+	// 3. In-flight counters: reset every tenant's to the count in Postgres.
+	//    The release above is then redundant this cycle, but it is right
+	//    straight away, rather than only after the count.
+	if r.inflight == nil {
+		return nil
+	}
+	counts, err := r.db.InFlightCounts(ctx)
+	if err != nil {
+		return err
+	}
+	drifts, err := r.inflight.Resync(ctx, counts)
+	if err != nil {
+		return err
+	}
+	for _, d := range drifts {
+		r.log.Warn("in-flight counter had drifted; reset from Postgres", "tenant_id", d.TenantID, "was", d.Was, "now", d.Now)
+	}
 	return nil
 }
