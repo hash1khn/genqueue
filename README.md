@@ -128,6 +128,7 @@ make check   # gofmt, go vet, staticcheck, then make test: what every commit mus
 make hooks   # once per clone: run make check before every git push
 make job ID=<generation id>   # one job's row, attempts, outbox row and stream state
 make verify  # after a load test: every job terminal, nothing left open or queued, counters and GPU totals consistent
+make bench   # the k6 load tests (k6 runs in Docker; stop make run first): writes docs/benchmarks.md
 ```
 
 Integration tests run against real Postgres and Redis (they're skipped by a plain `go test ./...` without the stack). Beyond the happy path, they cover the failure cases the design exists for:

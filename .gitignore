@@ -36,5 +36,8 @@ go.work.sum
 # Built binaries (make build)
 /bin/
 
+# Load-test output (make bench): k6 summaries and service logs
+/loadtest/results/
+
 # Personal Claude Code settings (.claude/settings.json is shared and committed)
 .claude/settings.local.json

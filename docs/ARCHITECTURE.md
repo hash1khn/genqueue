@@ -59,7 +59,9 @@ genqueue/
 │   ├── api/main.go
 │   ├── relay/main.go
 │   ├── worker/main.go
-│   └── migrate/main.go   # goose library, migrations embedded
+│   ├── migrate/main.go   # goose library, migrations embedded
+│   ├── verify/main.go    # make verify: post-load-test invariants
+│   └── bench/            # make bench: runs the k6 scenarios, writes docs/benchmarks.md
 ├── internal/
 │   ├── api/          # handlers, middleware, request/response types
 │   ├── auth/         # API key → tenant
@@ -74,10 +76,11 @@ genqueue/
 │   ├── ratelimit/    # Redis token bucket (Lua)
 │   ├── admission/    # queue depth + tenant in-flight checks (Lua)
 │   ├── events/       # Pub/Sub publish + SSE streaming
-│   └── telemetry/    # Prometheus metrics, OTel setup, slog
+│   ├── telemetry/    # Prometheus metrics, OTel setup, slog
+│   └── verify/       # the invariant checks behind make verify and make bench
 ├── migrations/       # goose SQL migrations + seed, embedded via //go:embed
 ├── deploy/           # docker-compose.yml (local stack), prometheus.yml, grafana dashboards
-├── loadtest/         # k6 scripts
+├── loadtest/         # k6 scripts (results/ is gitignored)
 ├── mcp/              # TypeScript MCP server (M5)
 ├── docs/
 │   ├── ARCHITECTURE.md
@@ -578,6 +581,11 @@ Use `slog` JSON with `generation_id`, `tenant_id`, `attempt`, `worker_id` and `t
 | `priority.js` | Pro p95 wait stays low while free traffic floods the system; free jobs still complete |
 | `flaky.js` | 20% transient failures: retries succeed, wasted GPU-seconds are reported |
 | `idempotency.js` | Duplicate submissions never create duplicate jobs |
+| `steady.js` again, as `crash` | Two workers, one `SIGKILL`ed 20s in: every job it held is reclaimed and finishes, and how long that takes |
+
+`make bench` (`cmd/bench`) runs them all and writes `docs/benchmarks.md`. It needs only the compose stack (`make up && make migrate`) and nothing on `:8080`: for each scenario it builds and starts its own relay, worker(s) and api with a fixed profile (16 jobs at once on the mock image model at ¼ latency, about 40 jobs/s of capacity; tracing off), so the numbers don't depend on `.env`, and a scenario can change the worker (a flakier provider, a second worker to kill). k6 runs in Docker (`grafana/k6`), reaching the api at `host.docker.internal`. The scripts use two bench tenants (`bench-pro`, `bench-free`) whose rate and concurrency limits are high enough that only the backlog cap turns work away.
+
+Every job a run creates has an `Idempotency-Key` starting with the run ID, so after the system drains the numbers come from Postgres rather than client timings: wait is created → first attempt started, end-to-end is created → finished, and p50/p95 are `percentile_cont` per lane. k6's summary says what clients were told (202, 200 replay, 409, and each 429 reason). Each scenario then runs the `make verify` checks; a report with a `FAIL` is not a result. `make bench ONLY=steady,burst` runs some; service logs and k6 summaries go to `loadtest/results/` (gitignored).
 
 After each run, `make verify` (`cmd/verify`, `internal/verify`) waits up to `WAIT` (default 60s) for in-flight jobs to drain, then checks the invariants with SQL and Redis, printing `PASS`/`FAIL` per line and exiting 1 on any failure:
 - **every admitted job ends in a terminal state**
@@ -586,7 +594,7 @@ After each run, `make verify` (`cmd/verify`, `internal/verify`) waits up to `WAI
 - once the system is idle, `inflight:{tenant}` matches the Postgres count for every tenant
 - every job's `gpu_ms_total` equals the sum of its attempts' `gpu_ms` (nothing double-counted or dropped by fencing, estimates or replays)
 
-Run it with the relay and a worker still up: draining needs them.
+Run it with the relay and a worker still up: draining needs them. (`make bench` does this itself.)
 
 ---
 
@@ -606,7 +614,7 @@ Run it with the relay and a worker still up: draining needs them.
 
 ### M4: Observability + proof
 - **Build:** metrics, Grafana dashboard JSON, OTel tracing end to end, SSE, all k6 scripts, `make verify`, Prometheus, Grafana and Jaeger added to the compose stack, the benchmarks table filled in (with hardware stated), ADRs 0001–0006, an architecture screenshot.
-- **Done when:** someone can clone the repo, run `make up && make migrate && make run && make bench`, and reproduce your numbers.
+- **Done when:** someone can clone the repo, run `make up && make migrate && make bench`, and reproduce your numbers (`make bench` starts its own api, relay and workers).
 
 ### M5: Agent layer + polish
 - **Build:** TypeScript MCP server with the tools `create_generation`, `get_generation`, `cancel_generation` and `list_generations`; one real provider adapter (Replicate or fal) behind a flag; HMAC-signed webhooks with retries; a hosted live demo on Supabase, Upstash, R2 and Grafana Cloud (see [Hosted deployment](#hosted-deployment-m5)); a 2-minute demo video.
