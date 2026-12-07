@@ -9,6 +9,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 
 	"github.com/hash1khn/genqueue/internal/auth"
 )
@@ -57,6 +58,7 @@ func NewRouter(d Deps) http.Handler {
 
 	r.Get("/healthz", h.live)
 	r.Get("/readyz", h.ready)
+	r.Handle("/metrics", promhttp.Handler()) // Prometheus scrapes this; no auth, like /healthz
 
 	// Everything under /v1 needs an API key.
 	r.Route("/v1", func(r chi.Router) {

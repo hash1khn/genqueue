@@ -23,6 +23,7 @@ import (
 	"github.com/hash1khn/genqueue/internal/models"
 	"github.com/hash1khn/genqueue/internal/ratelimit"
 	"github.com/hash1khn/genqueue/internal/store"
+	"github.com/hash1khn/genqueue/internal/telemetry"
 )
 
 const (
@@ -340,6 +341,7 @@ func (h *generations) create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	telemetry.JobsAdmitted.WithLabelValues(lane, req.Model).Inc()
 	w.Header().Set("Location", generationsPathPrefix+g.ID)
 	writeJSON(w, http.StatusAccepted, toCreateResponse(g))
 }
@@ -361,6 +363,7 @@ func (h *generations) allow(w http.ResponseWriter, r *http.Request, tenant store
 		return true
 	}
 	if !d.Allowed {
+		telemetry.JobsRejected.WithLabelValues(telemetry.RejectRateLimited).Inc()
 		writeRetryLater(w, codeRateLimited, d.RetryAfterSeconds(),
 			fmt.Sprintf("rate limit of %d requests per minute exceeded", tenant.RateLimitPerMin))
 		return false
@@ -394,6 +397,7 @@ func (h *generations) admit(w http.ResponseWriter, r *http.Request, tenant store
 		case err != nil:
 			h.log.WarnContext(ctx, "queue depth check unavailable; skipping it", "lane", lane, "err", err)
 		case b.Full:
+			telemetry.JobsRejected.WithLabelValues(telemetry.RejectQueueFull).Inc()
 			writeRetryLater(w, codeQueueFull, b.RetryAfterS,
 				fmt.Sprintf("the %s queue is full (%d jobs waiting); retry later", lane, b.Depth))
 			return false, false
@@ -413,6 +417,7 @@ func (h *generations) admit(w http.ResponseWriter, r *http.Request, tenant store
 		holdsSlot = got
 	}
 	if !got {
+		telemetry.JobsRejected.WithLabelValues(telemetry.RejectTenantConcurrency).Inc()
 		writeRetryLater(w, codeTenantConcurrency, admission.TenantRetryAfterS,
 			fmt.Sprintf("%d jobs already in flight, the most this account may have", tenant.MaxInFlight))
 		return false, false
