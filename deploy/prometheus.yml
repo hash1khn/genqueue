@@ -11,10 +11,11 @@ scrape_configs:
       - targets: ["host.docker.internal:8080"]
 
   - job_name: genqueue-worker
-    # Add a target per extra worker process started with its own
-    # WORKER_METRICS_ADDR (e.g. "host.docker.internal:9093").
+    # :9093 is the second worker (WORKER_METRICS_ADDR=:9093 make run-worker,
+    # and make bench's crash scenario); it shows as down when not running.
+    # Add a target per further worker process.
     static_configs:
-      - targets: ["host.docker.internal:9091"]
+      - targets: ["host.docker.internal:9091", "host.docker.internal:9093"]
 
   - job_name: genqueue-relay
     static_configs:
