@@ -27,13 +27,14 @@ type fakeStore struct {
 	published []string                  // job IDs sent to PublishCancel
 	events    map[string][]events.Event // job ID → events sent to Publish
 	afterRead func(id string)           // if set, the next GetGeneration calls it once, after reading the row
+	traceOf   map[string]string         // job ID → the traceparent it was created with
 
 	createErr error // CreateGeneration fails with this
 	loseRace  bool  // CreateGeneration acts as if a concurrent identical request inserted first
 }
 
 func newFakeStore() *fakeStore {
-	return &fakeStore{byID: make(map[string]store.Generation), events: map[string][]events.Event{}}
+	return &fakeStore{byID: make(map[string]store.Generation), events: map[string][]events.Event{}, traceOf: map[string]string{}}
 }
 
 // Publish makes the fake the router's EventPublisher too.
@@ -76,6 +77,7 @@ func (f *fakeStore) CreateGeneration(ctx context.Context, n store.NewGeneration)
 		Lane: n.Lane, Status: "queued", MaxAttempts: 4,
 	}
 	f.byID[g.ID] = g
+	f.traceOf[g.ID] = n.Traceparent
 	return g, !f.loseRace, nil
 }
 

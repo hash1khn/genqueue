@@ -14,7 +14,8 @@ type OutboxRow struct {
 	GenerationID string
 	Lane         string
 	Traceparent  string
-	Attempt      int // the attempt this delivery will start
+	Attempt      int       // the attempt this delivery will start
+	AvailableAt  time.Time // when it became due: the start of its wait in the outbox
 }
 
 // RelayOutbox publishes up to limit due outbox rows, calling publish (an XADD)
@@ -32,7 +33,7 @@ func (s *Store) RelayOutbox(ctx context.Context, limit int, publish func(context
 	defer tx.Rollback(ctx) //nolint:errcheck
 
 	rows, err := tx.Query(ctx, `
-		SELECT o.id, o.generation_id, o.lane, COALESCE(o.traceparent, ''), g.attempts + 1
+		SELECT o.id, o.generation_id, o.lane, COALESCE(o.traceparent, ''), g.attempts + 1, o.available_at
 		  FROM outbox o
 		  JOIN generations g ON g.id = o.generation_id
 		 WHERE o.available_at <= now()
@@ -45,7 +46,7 @@ func (s *Store) RelayOutbox(ctx context.Context, limit int, publish func(context
 	var due []OutboxRow
 	for rows.Next() {
 		var r OutboxRow
-		if err := rows.Scan(&r.ID, &r.GenerationID, &r.Lane, &r.Traceparent, &r.Attempt); err != nil {
+		if err := rows.Scan(&r.ID, &r.GenerationID, &r.Lane, &r.Traceparent, &r.Attempt, &r.AvailableAt); err != nil {
 			rows.Close()
 			return 0, fmt.Errorf("scan outbox: %w", err)
 		}

@@ -24,10 +24,18 @@ type Deps struct {
 	Log    *slog.Logger
 	DB     *store.Store
 	Redis  *redis.Client
+
+	stopTracing func(context.Context) error
 }
 
-// Close releases the connections. Safe to defer right after Start succeeds.
+// Close flushes the last spans and releases the connections. Safe to defer
+// right after Start succeeds.
 func (d *Deps) Close() {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := d.stopTracing(ctx); err != nil {
+		d.Log.Warn("flush traces", "err", err)
+	}
 	d.Redis.Close()
 	d.DB.Close()
 }
@@ -66,7 +74,17 @@ func Start(ctx context.Context, service string) (*Deps, error) {
 		return nil, err
 	}
 
-	return &Deps{Config: cfg, Log: log, DB: db, Redis: rdb}, nil
+	stopTracing, err := telemetry.InitTracing(ctx, cfg.OTelServiceName+"-"+service, cfg.OTelEndpoint)
+	if err != nil {
+		rdb.Close()
+		db.Close()
+		return nil, err
+	}
+	if cfg.OTelEndpoint != "" {
+		log.Info("tracing on", "endpoint", cfg.OTelEndpoint)
+	}
+
+	return &Deps{Config: cfg, Log: log, DB: db, Redis: rdb, stopTracing: stopTracing}, nil
 }
 
 // ConnectRedis parses a redis:// or rediss:// URL and checks the server answers.

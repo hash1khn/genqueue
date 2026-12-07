@@ -321,7 +321,8 @@ func (h *generations) create(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	g, created, err := h.store.CreateGeneration(r.Context(), store.NewGeneration{
+	ctx, span := telemetry.Tracer().Start(r.Context(), "store.create_generation")
+	g, created, err := h.store.CreateGeneration(ctx, store.NewGeneration{
 		TenantID:       tenant.ID,
 		IdempotencyKey: key,
 		RequestHash:    reqHash,
@@ -329,7 +330,10 @@ func (h *generations) create(w http.ResponseWriter, r *http.Request) {
 		Prompt:         req.Prompt,
 		Params:         paramsJSON,
 		Lane:           lane,
+		// This request's span: the relay and the worker continue its trace.
+		Traceparent: telemetry.Traceparent(r.Context()),
 	})
+	telemetry.EndSpan(span, err)
 	if err != nil {
 		giveBack()
 		internalError(w, r, h.log, err)

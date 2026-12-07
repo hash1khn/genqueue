@@ -1,4 +1,4 @@
-// Package telemetry sets up logging (and, from M4, metrics and tracing).
+// Package telemetry sets up logging, Prometheus metrics and OpenTelemetry tracing.
 package telemetry
 
 import (
@@ -8,9 +8,10 @@ import (
 	"os"
 )
 
-// NewLogger returns a JSON logger writing to stdout at the given level.
+// NewLogger returns a JSON logger writing to stdout at the given level. Lines
+// logged with a context that carries a span get its trace_id and span_id.
 func NewLogger(level slog.Level) *slog.Logger {
-	return slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: level}))
+	return slog.New(traceHandler{slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: level})})
 }
 
 // RedisLogger adapts slog to go-redis's logging interface, so the library's

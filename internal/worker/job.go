@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/hash1khn/genqueue/internal/events"
 	"github.com/hash1khn/genqueue/internal/models"
@@ -36,6 +38,20 @@ func (p *Pool) handle(ctx context.Context, m queue.Message) {
 		return
 	}
 
+	// Continue the trace the relay put on the message. Every span below, and
+	// the traceparent of a retry this attempt schedules, joins it.
+	ctx = telemetry.WithTraceparent(ctx, m.Traceparent)
+	if !m.EnqueuedAt.IsZero() {
+		_, wait := telemetry.Tracer().Start(ctx, "queue.wait", trace.WithTimestamp(m.EnqueuedAt))
+		wait.End()
+	}
+	ctx, span := telemetry.Tracer().Start(ctx, "job.handle", trace.WithSpanKind(trace.SpanKindConsumer),
+		trace.WithAttributes(attribute.String("generation_id", m.GenerationID), attribute.String("worker_id", p.cfg.ID)))
+	defer span.End()
+	if sc := span.SpanContext(); sc.IsValid() {
+		log = log.With("trace_id", sc.TraceID().String())
+	}
+
 	// The job's context exists, and is watched for gen:cancel, before the
 	// claim. Registering after the claim would leave a gap: a DELETE landing
 	// between our claim's commit and the registration would publish a signal
@@ -45,7 +61,11 @@ func (p *Pool) handle(ctx context.Context, m queue.Message) {
 	defer cancelJob(nil)
 	defer p.watchCancel(m.GenerationID, cancelJob)()
 
-	action, job, err := p.db.Claim(ctx, m.GenerationID, p.cfg.ID, p.cfg.LeaseTTL)
+	claimCtx, claimSpan := telemetry.Tracer().Start(ctx, "store.claim")
+	action, job, err := p.db.Claim(claimCtx, m.GenerationID, p.cfg.ID, p.cfg.LeaseTTL)
+	claimSpan.SetAttributes(attribute.String("action", action.String()))
+	telemetry.EndSpan(claimSpan, err)
+	span.SetAttributes(attribute.String("claim", action.String()))
 	if err != nil {
 		// Not acked: the message stays pending and XAUTOCLAIM retries it later.
 		log.Error("claim failed", "err", err)
@@ -157,9 +177,12 @@ func (p *Pool) run(ctx, jobCtx context.Context, cancelJob context.CancelCauseFun
 	_ = json.Unmarshal(job.Params, &params) // validated by the API; a bad value just means defaults
 
 	start := time.Now()
-	res, err := p.prov.Generate(runCtx, provider.Request{
+	genCtx, genSpan := telemetry.Tracer().Start(runCtx, "provider.generate", trace.WithAttributes(
+		attribute.String("model", job.Model), attribute.Int("attempt", job.Attempt)))
+	res, err := p.prov.Generate(genCtx, provider.Request{
 		GenerationID: job.ID, Model: job.Model, Prompt: job.Prompt, Params: params,
 	}, func(pct int) { p.publish(ctx, log, job.ID, events.Progress(pct)) })
+	telemetry.EndSpan(genSpan, err)
 	gpu := time.Since(start)
 
 	var outputKey string
@@ -168,7 +191,10 @@ func (p *Pool) run(ctx, jobCtx context.Context, cancelJob context.CancelCauseFun
 		// Deterministic key: if this job ever runs twice, the second upload
 		// overwrites the first instead of leaving a duplicate.
 		outputKey = "outputs/" + job.ID + extension(res.ContentType)
-		if upErr := p.out.Put(runCtx, outputKey, res.ContentType, res.Data); upErr != nil {
+		upCtx, upSpan := telemetry.Tracer().Start(runCtx, "storage.put", trace.WithAttributes(attribute.String("key", outputKey)))
+		upErr := p.out.Put(upCtx, outputKey, res.ContentType, res.Data)
+		telemetry.EndSpan(upSpan, upErr)
+		if upErr != nil {
 			err = fmt.Errorf("upload output: %w: %w", upErr, provider.ErrTransient)
 		}
 	}
@@ -214,7 +240,15 @@ func (p *Pool) run(ctx, jobCtx context.Context, cancelJob context.CancelCauseFun
 		retryOrFail(&o, job, store.OutcomeTransientError, err.Error())
 	}
 
-	if err := p.db.Finish(ctx, o); err != nil {
+	// A retry's outbox row carries this attempt's trace, so the next attempt
+	// shows up in the same trace, under this one.
+	o.Traceparent = telemetry.Traceparent(ctx)
+	trace.SpanFromContext(ctx).SetAttributes(
+		attribute.Int("attempt", job.Attempt), attribute.String("status", o.Status), attribute.String("outcome", o.Outcome))
+	finCtx, finSpan := telemetry.Tracer().Start(ctx, "store.finish")
+	err = p.db.Finish(finCtx, o)
+	telemetry.EndSpan(finSpan, err)
+	if err != nil {
 		var lost *store.LeaseLostError
 		if errors.As(err, &lost) {
 			observeLeaseLost(job, lost.LostAttempt, time.Since(began))

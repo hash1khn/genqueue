@@ -19,6 +19,10 @@ type Config struct {
 	DBSchema    string     `env:"DB_SCHEMA"   envDefault:"genqueue"`
 	RedisURL    string     `env:"REDIS_URL,required,notEmpty"`
 	LogLevel    slog.Level `env:"LOG_LEVEL"   envDefault:"info"`
+	// Tracing: empty endpoint turns it off. Each binary reports as
+	// "<service name>-api", "-relay" or "-worker".
+	OTelEndpoint    string `env:"OTEL_EXPORTER_OTLP_ENDPOINT"`
+	OTelServiceName string `env:"OTEL_SERVICE_NAME" envDefault:"genqueue"`
 	// LeaseTTL is how long a worker's claim on a job lasts without a heartbeat.
 	// Workers and the reconciler must agree on it, so it lives here.
 	LeaseTTL time.Duration `env:"LEASE_TTL" envDefault:"30s"`

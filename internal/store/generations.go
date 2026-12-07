@@ -41,6 +41,7 @@ type NewGeneration struct {
 	Prompt         string
 	Params         json.RawMessage
 	Lane           string
+	Traceparent    string // the submitting request's trace, carried on the outbox row; "" for none
 }
 
 // generationColumns must stay in the same order as Generation.scanDest.
@@ -98,7 +99,7 @@ func (s *Store) CreateGeneration(ctx context.Context, n NewGeneration) (g Genera
 
 	// The "please publish me" row commits atomically with the job (ADR-0002).
 	if _, err := tx.Exec(ctx,
-		`INSERT INTO outbox (generation_id, lane) VALUES ($1, $2)`, g.ID, g.Lane,
+		`INSERT INTO outbox (generation_id, lane, traceparent) VALUES ($1, $2, NULLIF($3, ''))`, g.ID, g.Lane, n.Traceparent,
 	); err != nil {
 		return Generation{}, false, fmt.Errorf("insert outbox: %w", err)
 	}

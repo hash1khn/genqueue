@@ -272,6 +272,7 @@ type Outcome struct {
 	GPUMs        int64
 	OutputKey    string        // with succeeded
 	RetryAfter   time.Duration // with retry_scheduled: delay before the job is re-published
+	Traceparent  string        // with retry_scheduled: the retry continues this trace
 }
 
 // Finish records an attempt's outcome. The job update is fenced: it only
@@ -321,9 +322,9 @@ func (s *Store) Finish(ctx context.Context, o Outcome) error {
 	if o.Status == StatusRetryScheduled {
 		// A durable delayed retry: the relay publishes this row once available_at passes.
 		if _, err := tx.Exec(ctx, `
-			INSERT INTO outbox (generation_id, lane, available_at)
-			VALUES ($1, $2, now() + $3::bigint * interval '1 millisecond')`,
-			o.GenerationID, lane, ms(o.RetryAfter)); err != nil {
+			INSERT INTO outbox (generation_id, lane, available_at, traceparent)
+			VALUES ($1, $2, now() + $3::bigint * interval '1 millisecond', NULLIF($4, ''))`,
+			o.GenerationID, lane, ms(o.RetryAfter), o.Traceparent); err != nil {
 			return fmt.Errorf("insert retry outbox row: %w", err)
 		}
 	}

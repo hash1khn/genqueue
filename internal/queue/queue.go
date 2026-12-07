@@ -56,6 +56,7 @@ type Message struct {
 	GenerationID string
 	Attempt      int
 	Traceparent  string
+	EnqueuedAt   time.Time // when the relay published it (the relay's clock); zero if missing
 }
 
 // Queue wraps a Redis client.
@@ -137,9 +138,10 @@ func (q *Queue) read(ctx context.Context, a *redis.XReadGroupArgs) ([]Message, e
 func parse(stream string, m redis.XMessage) Message {
 	str := func(k string) string { v, _ := m.Values[k].(string); return v }
 	attempt, _ := strconv.Atoi(str("attempt"))
+	enqueued, _ := time.Parse(time.RFC3339Nano, str("enqueued_at"))
 	return Message{
 		ID: m.ID, Stream: stream,
-		GenerationID: str("generation_id"), Attempt: attempt, Traceparent: str("traceparent"),
+		GenerationID: str("generation_id"), Attempt: attempt, Traceparent: str("traceparent"), EnqueuedAt: enqueued,
 	}
 }
 

@@ -529,9 +529,28 @@ Where they come from (all defined in `internal/telemetry/metrics.go`):
 
 Start a span in the API, store `traceparent` in the outbox row (`outbox.traceparent`) and the stream message, and continue the trace in the relay and worker. One trace should show the full journey: HTTP → DB insert → outbox wait → queue wait → provider call → upload.
 
+```
+POST /v1/generations                 api
+├── store.create_generation
+├── outbox.wait                      relay: available_at → publish
+└── queue.publish
+    ├── queue.wait                   worker: enqueued_at → read
+    └── job.handle                   one per attempt
+        ├── store.claim
+        ├── provider.generate
+        ├── storage.put
+        ├── store.finish
+        ├── outbox.wait              a retry: its outbox row carries this attempt's traceparent
+        └── queue.publish → queue.wait, job.handle (attempt 2) …
+```
+
+The two wait spans are drawn after the fact: they start at a recorded time (`available_at` from Postgres, `enqueued_at` from the relay) and end when the wait ends, so the waits show up as bars in the trace. `TestOneTraceFromSubmitToFinish` checks a job that fails once lands, both attempts included, in the submitter's trace.
+
+Setup (`internal/telemetry/tracing.go`): OTLP over HTTP to `OTEL_EXPORTER_OTLP_ENDPOINT` (Jaeger locally, Grafana Cloud hosted, with `OTEL_EXPORTER_OTLP_HEADERS`); empty turns tracing off. The services report as `genqueue-api`, `genqueue-relay` and `genqueue-worker`. Every new trace is sampled (`ParentBased(AlwaysSample)`); at real volume you would sample a fraction. A client's `traceparent` header is continued, and every response carries `X-Trace-Id`. `/metrics`, `/healthz` and `/readyz` are not traced, or Prometheus alone would add a trace every 15s. A job re-enqueued by the reconciler or the DLQ replay has no traceparent and starts a new trace.
+
 ### Logs
 
-Use `slog` JSON with `generation_id`, `tenant_id`, `attempt`, `worker_id` and `trace_id` on every line.
+Use `slog` JSON with `generation_id`, `tenant_id`, `attempt`, `worker_id` and `trace_id` on every line. The logger adds `trace_id` and `span_id` to any line logged with a context that holds a span (`InfoContext`, `LogAttrs`); the worker also puts `trace_id` on its per-job logger, so every line about a job links to its trace.
 
 ---
 

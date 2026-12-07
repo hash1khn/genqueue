@@ -11,6 +11,10 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/google/uuid"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/hash1khn/genqueue/internal/auth"
 	"github.com/hash1khn/genqueue/internal/store"
@@ -34,6 +38,31 @@ func requestIDFrom(ctx context.Context) string {
 	return id
 }
 
+// traceRequests starts a server span for each request, continuing the
+// caller's trace if it sent a traceparent header, and returns the trace ID in
+// X-Trace-Id so a client (or a k6 run) can look the request up in Jaeger.
+// requestLogger, inside it, names the span after the matched route and
+// records the status, since neither is known until the handler has run.
+//
+// Health checks and /metrics get no span: Prometheus alone would add a trace
+// every 15 seconds.
+func traceRequests(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/healthz", "/readyz", "/metrics":
+			next.ServeHTTP(w, r)
+			return
+		}
+		ctx := telemetry.FromHeaders(r.Context(), propagation.HeaderCarrier(r.Header))
+		ctx, span := telemetry.Tracer().Start(ctx, r.Method, trace.WithSpanKind(trace.SpanKindServer))
+		defer span.End()
+		if sc := span.SpanContext(); sc.IsValid() {
+			w.Header().Set("X-Trace-Id", sc.TraceID().String())
+		}
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
 // requestLogger logs one line per request and records its duration in
 // genqueue_http_request_duration_seconds. It's a middleware: a function that
 // takes the next handler and returns a new handler wrapping it.
@@ -50,9 +79,16 @@ func requestLogger(log *slog.Logger) func(http.Handler) http.Handler {
 			if status == 0 { // handler wrote nothing: net/http sends 200
 				status = http.StatusOK
 			}
+			route := routeOf(r)
 			telemetry.HTTPDuration.
-				WithLabelValues(routeOf(r), r.Method, strconv.Itoa(status)).
+				WithLabelValues(route, r.Method, strconv.Itoa(status)).
 				Observe(time.Since(start).Seconds())
+			span := trace.SpanFromContext(r.Context()) // a no-op span if traceRequests skipped this path
+			span.SetName(r.Method + " " + route)
+			span.SetAttributes(attribute.String("http.route", route), attribute.Int("http.response.status_code", status))
+			if status >= 500 {
+				span.SetStatus(codes.Error, http.StatusText(status))
+			}
 			log.LogAttrs(r.Context(), slog.LevelInfo, "http request",
 				slog.String("method", r.Method),
 				slog.String("path", r.URL.Path),

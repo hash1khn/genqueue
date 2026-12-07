@@ -53,6 +53,7 @@ func NewRouter(d Deps) http.Handler {
 	// Order matters: each middleware wraps the ones after it. The logger sits
 	// outside Recoverer, so a panic that Recoverer turns into a 500 still gets logged.
 	r.Use(requestID)
+	r.Use(traceRequests) // outside the logger, so its log line carries the trace_id
 	r.Use(requestLogger(d.Logger))
 	r.Use(middleware.Recoverer)
 
