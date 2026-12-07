@@ -16,6 +16,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/http/pprof"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -174,11 +175,28 @@ func (c StateCollector) Collect(ch chan<- prometheus.Metric) {
 func ServeMetrics(ctx context.Context, addr string, log *slog.Logger) error {
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", promhttp.Handler())
-	srv := &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	return serve(ctx, "metrics", addr, mux, log)
+}
+
+// ServePprof serves the runtime profiles (net/http/pprof) on addr until ctx
+// ends. Its own mux and port: pprof registers itself on http.DefaultServeMux,
+// which nothing here serves, so profiles never leak onto the API's port.
+func ServePprof(ctx context.Context, addr string, log *slog.Logger) error {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/debug/pprof/", pprof.Index) // also serves heap, goroutine, allocs, block, mutex...
+	mux.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
+	mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
+	mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
+	mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
+	return serve(ctx, "pprof", addr, mux, log)
+}
+
+func serve(ctx context.Context, name, addr string, h http.Handler, log *slog.Logger) error {
+	srv := &http.Server{Addr: addr, Handler: h, ReadHeaderTimeout: 5 * time.Second}
 
 	ln, err := net.Listen("tcp", addr) // listen now, so a port clash fails startup instead of being logged later
 	if err != nil {
-		return fmt.Errorf("metrics listener: %w", err)
+		return fmt.Errorf("%s listener: %w", name, err)
 	}
 	go func() {
 		<-ctx.Done()
@@ -188,9 +206,9 @@ func ServeMetrics(ctx context.Context, addr string, log *slog.Logger) error {
 	}()
 	go func() {
 		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			log.Error("metrics server", "err", err)
+			log.Error(name+" server", "err", err)
 		}
 	}()
-	log.Info("metrics listening", "addr", addr)
+	log.Info(name+" listening", "addr", addr)
 	return nil
 }

@@ -58,6 +58,12 @@ func Start(ctx context.Context, service string) (*Deps, error) {
 	slog.SetDefault(log)
 	redis.SetLogger(telemetry.RedisLogger{Log: log})
 
+	if cfg.PprofAddr != "" { // until the process's ctx ends
+		if err := telemetry.ServePprof(ctx, cfg.PprofAddr, log); err != nil {
+			return nil, err
+		}
+	}
+
 	// Give startup connections a deadline so a dead database fails fast
 	// instead of hanging forever.
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)

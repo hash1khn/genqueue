@@ -557,6 +557,10 @@ Setup (`internal/telemetry/tracing.go`): OTLP over HTTP to `OTEL_EXPORTER_OTLP_E
 
 Use `slog` JSON with `generation_id`, `tenant_id`, `attempt`, `worker_id` and `trace_id` on every line. The logger adds `trace_id` and `span_id` to any line logged with a context that holds a span (`InfoContext`, `LogAttrs`); the worker also puts `trace_id` on its per-job logger, so every line about a job links to its trace.
 
+### Profiling
+
+`PPROF_ADDR` (off when empty) serves `net/http/pprof` on its own listener, never on the API's or the metrics port (`TestProfilesOnlyOnThePprofPort`): profiles expose internals, so bind it to localhost. Profile one binary at a time under load, e.g. `PPROF_ADDR=localhost:6060 make run-api`, then `go tool pprof -http=: 'http://localhost:6060/debug/pprof/profile?seconds=20'`.
+
 ---
 
 ## 8. Testing

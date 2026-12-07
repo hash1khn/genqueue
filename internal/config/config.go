@@ -23,6 +23,9 @@ type Config struct {
 	// "<service name>-api", "-relay" or "-worker".
 	OTelEndpoint    string `env:"OTEL_EXPORTER_OTLP_ENDPOINT"`
 	OTelServiceName string `env:"OTEL_SERVICE_NAME" envDefault:"genqueue"`
+	// PprofAddr serves net/http/pprof (CPU, heap, goroutine profiles) when set.
+	// Off by default; bind it to localhost, the profiles expose internals.
+	PprofAddr string `env:"PPROF_ADDR"`
 	// LeaseTTL is how long a worker's claim on a job lasts without a heartbeat.
 	// Workers and the reconciler must agree on it, so it lives here.
 	LeaseTTL time.Duration `env:"LEASE_TTL" envDefault:"30s"`

@@ -173,7 +173,7 @@ Each decision is recorded as an ADR with the alternatives I rejected:
 
 ## Observability
 
-Grafana dashboard (`deploy/grafana/`) shows queue depth per lane, queue-wait, end-to-end and run-time percentiles, API latency by route, admission rejections by reason, retry and DLQ rates, and GPU-seconds spent vs wasted per model. Every job is one trace in Jaeger, from the `POST` through the outbox and the queue to each attempt's provider call and upload; every response carries its `X-Trace-Id`, and every log line about a job its `trace_id`.
+Grafana dashboard (`deploy/grafana/`) shows queue depth per lane, queue-wait, end-to-end and run-time percentiles, API latency by route, admission rejections by reason, retry and DLQ rates, and GPU-seconds spent vs wasted per model. Every job is one trace in Jaeger, from the `POST` through the outbox and the queue to each attempt's provider call and upload; every response carries its `X-Trace-Id`, and every log line about a job its `trace_id`. Setting `PPROF_ADDR` (e.g. `localhost:6060`) serves CPU and heap profiles on a separate port.
 
 <!-- TODO: dashboard screenshot -->
 

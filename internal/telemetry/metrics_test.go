@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -39,4 +41,52 @@ genqueue_queue_depth{lane="high"} 42
 	if err := testutil.GatherAndCompare(reg, strings.NewReader(want)); err != nil {
 		t.Error(err)
 	}
+}
+
+// Profiles are served on their own listener only: never on the metrics port
+// (which Prometheus, and so anyone who can reach it, scrapes).
+func TestProfilesOnlyOnThePprofPort(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	log := slog.New(slog.DiscardHandler)
+	metricsAddr, pprofAddr := freeAddr(t), freeAddr(t)
+	if err := ServeMetrics(ctx, metricsAddr, log); err != nil {
+		t.Fatal(err)
+	}
+	if err := ServePprof(ctx, pprofAddr, log); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, c := range []struct {
+		addr, path string
+		want       int
+	}{
+		{pprofAddr, "/debug/pprof/", http.StatusOK},
+		{pprofAddr, "/debug/pprof/cmdline", http.StatusOK},
+		{pprofAddr, "/debug/pprof/goroutine?debug=1", http.StatusOK},
+		{pprofAddr, "/metrics", http.StatusNotFound},
+		{metricsAddr, "/metrics", http.StatusOK},
+		{metricsAddr, "/debug/pprof/", http.StatusNotFound},
+		{metricsAddr, "/debug/pprof/cmdline", http.StatusNotFound},
+	} {
+		resp, err := http.Get("http://" + c.addr + c.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != c.want {
+			t.Errorf("GET %s%s = %d, want %d", c.addr, c.path, resp.StatusCode, c.want)
+		}
+	}
+}
+
+// freeAddr is a localhost address with a port nothing is listening on.
+func freeAddr(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	return ln.Addr().String()
 }
