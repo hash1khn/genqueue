@@ -33,7 +33,7 @@ type ReconcilerConfig struct {
 // implements it.
 type InFlight interface {
 	Release(ctx context.Context, tenantID string) error
-	Resync(ctx context.Context, counts map[string]int) ([]admission.Drift, error)
+	Resync(ctx context.Context, count func(context.Context) (map[string]int, error)) ([]admission.Drift, error)
 }
 
 // Events publishes a job's live status for SSE. *events.Publisher implements it.
@@ -132,11 +132,7 @@ func (r *Reconciler) reconcile(ctx context.Context) error {
 	if r.inflight == nil {
 		return nil
 	}
-	counts, err := r.db.InFlightCounts(ctx)
-	if err != nil {
-		return err
-	}
-	drifts, err := r.inflight.Resync(ctx, counts)
+	drifts, err := r.inflight.Resync(ctx, r.db.InFlightCounts)
 	if err != nil {
 		return err
 	}

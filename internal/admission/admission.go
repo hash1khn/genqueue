@@ -141,72 +141,107 @@ func (a *Admission) Counters(ctx context.Context) (map[string]int, error) {
 	return out, nil
 }
 
+// For each key, "if it still holds the value we read, set it to the count"
+// (ARGV holds pairs: the value read, "" for no key; then the count, where 0
+// deletes the key). Returns the 1-based indexes of the keys it wrote.
+var resyncScript = redis.NewScript(`
+local written = {}
+for i, key in ipairs(KEYS) do
+  if (redis.call('GET', key) or '') == ARGV[2*i-1] then
+    if ARGV[2*i] == '0' then redis.call('DEL', key) else redis.call('SET', key, ARGV[2*i]) end
+    written[#written+1] = i
+  end
+end
+return written
+`)
+
 // Resync sets every tenant's in-flight counter to the authoritative count from
-// Postgres (counts: tenant → jobs in flight; a tenant missing has none) and
-// reports the counters that were wrong.
+// Postgres (count returns tenant → jobs in flight; a tenant missing has none)
+// and reports the counters it corrected.
 //
 // The counter drifts when something dies between a Postgres commit and the
 // Redis call that should follow it (an API crash after Acquire, a worker
 // crash after Finish), or when Redis loses recent writes. Resync bounds the
 // damage to one reconciler interval.
 //
-// It isn't atomic with admissions: a job admitted between the Postgres count
-// and the SET is missing from the new value until the next resync. That's
-// accepted; the alternative would be making every admission wait on Postgres.
-func (a *Admission) Resync(ctx context.Context, counts map[string]int) ([]Drift, error) {
-	// Every tenant that has a counter or should have one.
-	tenants := map[string]bool{}
-	for id := range counts {
-		tenants[id] = true
-	}
-	// SCAN, not KEYS: it walks the keyspace in pages instead of blocking Redis.
+// Under load, Acquire and Release run while Resync does, so the order matters.
+// It reads the counters first, then counts Postgres, then writes each counter
+// only if nobody changed it since it was read. Writing blindly would undo a
+// release that landed after the count (the job was counted as running, then
+// finished and released its slot): the counter would stay one too high, with
+// nothing left to release it, until the next resync (seen in the priority
+// load test). A counter that changed is skipped and fixed next cycle.
+//
+// What remains: a job admitted (INCR) before the read but committed after the
+// count is missing from the new value until the next resync, so the tenant can
+// briefly run one job over its limit. Release never goes below 0, so this never
+// outlives the jobs in flight. The alternative would be making every admission
+// wait on Postgres.
+func (a *Admission) Resync(ctx context.Context, count func(context.Context) (map[string]int, error)) ([]Drift, error) {
+	// 1. The counters as they are now. SCAN, not KEYS: it walks the keyspace
+	//    in pages instead of blocking Redis.
+	read := map[string]string{} // tenant → counter value; no entry for no key
+	var keys []string
 	iter := a.rdb.Scan(ctx, 0, InFlightKey("*"), 500).Iterator()
 	for key := range iter.Vals(ctx) { // a range-over-func iterator (Go 1.23+)
-		tenants[strings.TrimPrefix(key, InFlightKey(""))] = true
+		keys = append(keys, key)
 	}
 	if err := iter.Err(); err != nil {
 		return nil, fmt.Errorf("scan in-flight counters: %w", err)
 	}
-	if len(tenants) == 0 {
-		return nil, nil
+	if len(keys) > 0 {
+		vals, err := a.rdb.MGet(ctx, keys...).Result()
+		if err != nil {
+			return nil, fmt.Errorf("read in-flight counters: %w", err)
+		}
+		for i, key := range keys {
+			if s, ok := vals[i].(string); ok { // nil: deleted since the SCAN
+				read[strings.TrimPrefix(key, InFlightKey(""))] = s
+			}
+		}
 	}
 
-	ids := make([]string, 0, len(tenants))
-	keys := make([]string, 0, len(tenants))
-	for id := range tenants {
-		ids = append(ids, id)
-		keys = append(keys, InFlightKey(id))
-	}
-	current, err := a.rdb.MGet(ctx, keys...).Result()
+	// 2. The truth.
+	counts, err := count(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("read in-flight counters: %w", err)
+		return nil, err
 	}
 
+	// 3. The counters that differ, written only if unchanged since step 1.
 	var drifts []Drift
-	pipe := a.rdb.Pipeline()
-	for i, id := range ids {
-		was := 0
-		if s, ok := current[i].(string); ok {
-			was, _ = strconv.Atoi(s)
+	var writeKeys []string
+	var args []any
+	seen := map[string]bool{}
+	check := func(id string) {
+		if seen[id] {
+			return
 		}
-		want := counts[id]
-		if was == want {
-			continue
+		seen[id] = true
+		was, _ := strconv.Atoi(read[id]) // no key reads as 0
+		if want := counts[id]; was != want {
+			drifts = append(drifts, Drift{TenantID: id, Was: was, Now: want})
+			writeKeys = append(writeKeys, InFlightKey(id))
+			args = append(args, read[id], want)
 		}
-		drifts = append(drifts, Drift{TenantID: id, Was: was, Now: want})
-		if want == 0 {
-			pipe.Del(ctx, keys[i]) // a missing key reads as 0
-		} else {
-			pipe.Set(ctx, keys[i], want, 0)
-		}
+	}
+	for id := range read {
+		check(id)
+	}
+	for id := range counts {
+		check(id)
 	}
 	if len(drifts) == 0 {
 		return nil, nil
 	}
-	if _, err := pipe.Exec(ctx); err != nil {
+	written, err := resyncScript.Run(ctx, a.rdb, writeKeys, args...).Int64Slice()
+	if err != nil {
 		return nil, fmt.Errorf("write in-flight counters: %w", err)
 	}
-	return drifts, nil
+	corrected := make([]Drift, 0, len(written))
+	for _, i := range written {
+		corrected = append(corrected, drifts[i-1])
+	}
+	return corrected, nil
 }
 
 func throughputKey(lane string) string { return "tput:" + lane }
