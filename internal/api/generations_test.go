@@ -26,6 +26,7 @@ type fakeStore struct {
 	byID      map[string]store.Generation
 	published []string                  // job IDs sent to PublishCancel
 	events    map[string][]events.Event // job ID → events sent to Publish
+	afterRead func(id string)           // if set, the next GetGeneration calls it once, after reading the row
 
 	createErr error // CreateGeneration fails with this
 	loseRace  bool  // CreateGeneration acts as if a concurrent identical request inserted first
@@ -92,10 +93,15 @@ func (f *fakeStore) CountInFlight(_ context.Context, tenantID string) (int, erro
 
 func (f *fakeStore) GetGeneration(_ context.Context, tenantID, id string) (store.Generation, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	g, ok := f.byID[id]
+	afterRead := f.afterRead
+	f.afterRead = nil // one-shot
+	f.mu.Unlock()
 	if !ok || g.TenantID != tenantID {
 		return store.Generation{}, store.ErrNotFound
+	}
+	if afterRead != nil {
+		afterRead(id) // something happens to the job just after this read
 	}
 	return g, nil
 }

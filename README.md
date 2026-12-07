@@ -108,7 +108,7 @@ curl -N localhost:8080/v1/generations/0193a7c2-.../events -H "Authorization: Bea
 |---|---|---|
 | `POST` | `/v1/generations` | Submit a job (requires `Idempotency-Key`) |
 | `GET` | `/v1/generations/{id}` | Job status, presigned output URL, attempts, cost |
-| `GET` | `/v1/generations/{id}/events` | Live status via SSE _(M4)_ |
+| `GET` | `/v1/generations/{id}/events` | Live status via SSE: a `snapshot`, then `status`/`progress` events, then `done` |
 | `DELETE` | `/v1/generations/{id}` | Cancel: `200` if nothing was running it, `202` if its worker has been told to stop |
 | `POST` | `/admin/dlq/replay?limit=N` | Re-enqueue dead-lettered jobs (admin key; off when `ADMIN_API_KEY` is unset) |
 | `GET` | `/healthz`, `/readyz` | Liveness, and readiness (Postgres + Redis) |

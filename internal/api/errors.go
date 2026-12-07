@@ -18,6 +18,7 @@ const (
 	codeRateLimited          = "rate_limited"
 	codeTenantConcurrency    = "tenant_concurrency"
 	codeQueueFull            = "queue_full"
+	codeUnavailable          = "unavailable"
 	codeInternal             = "internal_error"
 )
 

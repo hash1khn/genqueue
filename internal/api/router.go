@@ -24,6 +24,9 @@ type Deps struct {
 	OutputURLTTL time.Duration    // how long a presigned output link works
 	Cancels      CancelPublisher  // optional; without it running jobs stop at their next heartbeat
 	Events       EventPublisher   // optional; without it no live events are published
+	Subscriber   EventSubscriber  // optional; without it GET /v1/generations/{id}/events doesn't exist
+	SSEKeepAlive time.Duration    // SSE ping interval; 0 means 15s
+	Shutdown     <-chan struct{}  // closed when the server starts shutting down, to end SSE streams
 	RateLimiter  RateLimiter      // optional; without it submissions aren't rate limited
 	Admission    Admitter         // optional; without it there's no admission control
 	MaxBacklog   map[string]int64 // lane → queue depth at which new jobs get 429 queue_full
@@ -39,6 +42,10 @@ func NewRouter(d Deps) http.Handler {
 		store: d.Generations, outputs: d.Outputs, urlTTL: d.OutputURLTTL,
 		cancels: d.Cancels, events: d.Events, limiter: d.RateLimiter, leaseTTL: d.LeaseTTL, log: d.Logger,
 		admission: d.Admission, maxBacklog: d.MaxBacklog,
+		subscriber: d.Subscriber, keepAlive: d.SSEKeepAlive, shutdown: d.Shutdown,
+	}
+	if g.keepAlive <= 0 {
+		g.keepAlive = defaultKeepAlive
 	}
 
 	r := chi.NewRouter()
@@ -57,6 +64,9 @@ func NewRouter(d Deps) http.Handler {
 		r.Post("/generations", g.create)
 		r.Get("/generations/{id}", g.get)
 		r.Delete("/generations/{id}", g.cancel)
+		if d.Subscriber != nil {
+			r.Get("/generations/{id}/events", g.stream)
+		}
 	})
 
 	// Operator endpoints. Without an admin key they don't exist (404), so an

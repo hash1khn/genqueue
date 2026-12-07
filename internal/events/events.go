@@ -12,6 +12,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sync"
 
 	"github.com/redis/go-redis/v9"
 )
@@ -60,4 +61,51 @@ func (p *Publisher) Publish(ctx context.Context, generationID string, e Event) e
 		return fmt.Errorf("publish %s: %w", Channel(generationID), err)
 	}
 	return nil
+}
+
+// Subscriber follows jobs' events.
+type Subscriber struct{ rdb *redis.Client }
+
+func NewSubscriber(rdb *redis.Client) *Subscriber { return &Subscriber{rdb: rdb} }
+
+// Subscribe follows one job's events. It returns once Redis has confirmed the
+// subscription, so every event published after that is delivered (while the
+// connection lasts). Call stop when done; the channel then closes.
+//
+// Each subscription holds its own Redis connection for as long as it lasts.
+// That's simple and fine for hundreds of watchers per API instance; for many
+// thousands, one PSUBSCRIBE gen:events:* per instance fanning out in-process
+// would use one connection instead.
+func (s *Subscriber) Subscribe(ctx context.Context, generationID string) (_ <-chan Event, stop func(), _ error) {
+	ps := s.rdb.Subscribe(ctx, Channel(generationID))
+	if _, err := ps.Receive(ctx); err != nil { // the subscribe confirmation
+		ps.Close()
+		return nil, nil, fmt.Errorf("subscribe %s: %w", Channel(generationID), err)
+	}
+
+	out := make(chan Event)
+	quit := make(chan struct{})
+	go func() {
+		defer close(out)
+		for m := range ps.Channel() { // closes when ps is closed
+			var e Event
+			if err := json.Unmarshal([]byte(m.Payload), &e); err != nil {
+				continue // not ours; nothing a watcher could do with it
+			}
+			select {
+			case out <- e:
+			case <-quit: // the watcher left without reading
+				return
+			}
+		}
+	}()
+
+	var once sync.Once
+	stop = func() {
+		once.Do(func() {
+			close(quit)
+			ps.Close()
+		})
+	}
+	return out, stop, nil
 }

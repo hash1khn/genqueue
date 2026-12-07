@@ -360,12 +360,31 @@ A stream message already published for a cancelled job hits a terminal row at cl
 
 ### 4.5 SSE
 
-`GET /v1/generations/{id}/events`:
-1. Send the current state from Postgres first, so late subscribers don't miss anything.
-2. `SUBSCRIBE gen:events:{id}`; forward events of type `status`, `progress` and `done`.
-3. Send a `: ping` comment every 15s; close on `done` or when the client disconnects (`r.Context().Done()`).
+`GET /v1/generations/{id}/events` (`internal/api/sse.go`):
+1. `SUBSCRIBE gen:events:{id}` and wait for Redis to confirm it.
+2. Read the job from Postgres and send it as a `snapshot` event (the `GET` body), so a late subscriber starts from the real state. If it is already terminal, send `done` and close.
+3. Forward the job's events as `status`, `progress` and `done`; close after `done`.
+4. Send a `: ping` comment every 15s. Close when the client disconnects (`r.Context().Done()`) or the server shuts down (`srv.Shutdown` waits for open requests, and a stream never ends by itself).
 
-Pub/Sub means it works whichever API instance the client is connected to.
+The subscribe comes **before** the read. The other order loses events: a job that finishes between the read and the subscribe publishes its `done` to nobody, and the client waits forever (`TestStreamSubscribesBeforeReading`). In this order an event can at worst arrive twice, once in the snapshot and once as an event, which is harmless.
+
+```
+event: snapshot
+data: {"id":"…","status":"running","attempts":1,…}
+
+event: progress
+data: {"type":"progress","pct":40}
+
+event: status
+data: {"type":"status","status":"retry_scheduled","attempt":1,"error":"…"}
+
+event: done
+data: {"type":"done","status":"succeeded"}
+```
+
+Who publishes: the worker (`running` on claim, `progress`, `retry_scheduled` or `done` after the outcome commits), the API (`done` on a `200` cancel) and the reconciler (`done` or `queued` for a recovered job). Events are best effort and published after the Postgres commit; a failed publish is only logged, because the snapshot is the source of truth.
+
+Pub/Sub means it works whichever API instance the client is connected to. Each stream holds one Redis connection while it is open; for many thousands of watchers per instance, one `PSUBSCRIBE gen:events:*` fanned out in-process would use one connection instead. If Redis is down the endpoint returns `503 unavailable` and the client polls `GET`.
 
 ---
 

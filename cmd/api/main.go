@@ -61,6 +61,11 @@ func run() error {
 	}
 	q, adm := queue.New(rdb), admission.New(rdb)
 
+	// srv.Shutdown waits for every open request to finish, and an SSE stream
+	// never finishes by itself. Closing this channel when shutdown begins ends
+	// the streams, so their clients reconnect to another instance.
+	stopStreams := make(chan struct{})
+
 	srv := &http.Server{
 		Addr: cfg.HTTPAddr,
 		Handler: api.NewRouter(api.Deps{
@@ -75,6 +80,8 @@ func run() error {
 			OutputURLTTL: cfg.OutputURLTTL,
 			Cancels:      q, // DELETE signals running workers through gen:cancel
 			Events:       events.NewPublisher(rdb),
+			Subscriber:   events.NewSubscriber(rdb),
+			Shutdown:     stopStreams,
 			RateLimiter:  ratelimit.New(rdb),
 			Admission:    adm,
 			MaxBacklog:   map[string]int64{"high": cfg.QueueMaxBacklogHigh, "low": cfg.QueueMaxBacklogLow},
@@ -86,6 +93,7 @@ func run() error {
 		IdleTimeout:       60 * time.Second,
 		// No WriteTimeout on purpose: SSE responses (/events) stay open for minutes.
 	}
+	srv.RegisterOnShutdown(func() { close(stopStreams) })
 
 	// ListenAndServe blocks, so run it in a goroutine and wait for either a
 	// server error or a shutdown signal.

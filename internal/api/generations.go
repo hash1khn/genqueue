@@ -79,14 +79,18 @@ type EventPublisher interface {
 }
 
 type generations struct {
-	store    GenerationStore
-	outputs  OutputSigner // nil: output_url is always null
-	urlTTL   time.Duration
-	cancels  CancelPublisher // nil: running jobs stop at their worker's next heartbeat
-	events   EventPublisher  // nil: no live events
-	limiter  RateLimiter     // nil: no rate limit
-	leaseTTL time.Duration
-	log      *slog.Logger
+	store   GenerationStore
+	outputs OutputSigner // nil: output_url is always null
+	urlTTL  time.Duration
+	cancels CancelPublisher // nil: running jobs stop at their worker's next heartbeat
+	events  EventPublisher  // nil: no live events
+
+	subscriber EventSubscriber // SSE; the /events route exists only when it's set
+	keepAlive  time.Duration   // SSE ping interval
+	shutdown   <-chan struct{} // closed when the server stops: ends open SSE streams
+	limiter    RateLimiter     // nil: no rate limit
+	leaseTTL   time.Duration
+	log        *slog.Logger
 
 	admission  Admitter         // nil: no admission control
 	maxBacklog map[string]int64 // lane → queue depth at which it's full; a lane missing here is unlimited
@@ -473,18 +477,23 @@ func (h *generations) get(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	writeJSON(w, http.StatusOK, h.view(r.Context(), g))
+}
+
+// view is the job as the API shows it, with a download link once it has output.
+func (h *generations) view(ctx context.Context, g store.Generation) generationResponse {
 	resp := toGenerationResponse(g)
 	if g.OutputKey != nil && h.outputs != nil {
-		// A fresh link on every GET: the bucket stays private, and a leaked link
+		// A fresh link on every read: the bucket stays private, and a leaked link
 		// stops working after urlTTL.
-		url, err := h.outputs.PresignGet(r.Context(), *g.OutputKey, h.urlTTL)
+		url, err := h.outputs.PresignGet(ctx, *g.OutputKey, h.urlTTL)
 		if err != nil {
-			h.log.ErrorContext(r.Context(), "presign output", "generation_id", g.ID, "err", err)
+			h.log.ErrorContext(ctx, "presign output", "generation_id", g.ID, "err", err)
 		} else {
 			resp.OutputURL = &url
 		}
 	}
-	writeJSON(w, http.StatusOK, resp)
+	return resp
 }
 
 // cancel handles DELETE /v1/generations/{id}. See docs/ARCHITECTURE.md §4.4.
