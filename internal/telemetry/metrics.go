@@ -22,6 +22,8 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
+
+	"github.com/hash1khn/genqueue/internal/models"
 )
 
 // Admission rejection reasons, the values of genqueue_jobs_rejected_total's label.
@@ -123,6 +125,18 @@ func init() {
 	}
 	for _, r := range []string{"lost_message", "redis_restart", "abandoned_lease"} {
 		ReconcilerReenqueued.WithLabelValues(r)
+	}
+	// The same for the per-model failure counters: these are the rare events
+	// (a crashed worker's lost lease happens once in a run) whose first
+	// increment would otherwise never show up in increase() or rate().
+	for _, m := range models.Names() {
+		LeaseLost.WithLabelValues(m)
+		for _, r := range []string{"transient_error", "timeout"} {
+			Retries.WithLabelValues(m, r)
+		}
+		for _, r := range []string{"transient_error", "permanent_error", "timeout", "lease_lost"} {
+			DLQ.WithLabelValues(m, r)
+		}
 	}
 }
 

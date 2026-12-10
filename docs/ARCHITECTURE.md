@@ -561,6 +561,11 @@ Use `slog` JSON with `generation_id`, `tenant_id`, `attempt`, `worker_id` and `t
 
 `PPROF_ADDR` (off when empty) serves `net/http/pprof` on its own listener, never on the API's or the metrics port (`TestProfilesOnlyOnThePprofPort`): profiles expose internals, so bind it to localhost. Profile one binary at a time under load, e.g. `PPROF_ADDR=localhost:6060 make run-api`, then `go tool pprof -http=: 'http://localhost:6060/debug/pprof/profile?seconds=20'`.
 
+**What a profile of the API's hot path found** (`POST /v1/generations`, the `make bench` profile, Apple M1):
+- At 35 accepted jobs/s the API used 3% of one core: about 0.9 ms of CPU per job. An accepted job costs five Postgres round trips (the idempotency lookup, then `BEGIN`, the two `INSERT`s, `COMMIT`) and three Redis calls (rate limit, backlog, tenant slot).
+- Replays (`idempotency.js`, ~4,000 requests/s) used 0.6 of a core: about 150 µs per request. 47% of the samples were socket syscalls and about 25% the scheduler parking and waking goroutines around them; JSON, routing, hashing and logging together were under 5%. Of the handler's own time, 90% was its single Postgres round trip.
+- So the API is bound by round trips, not CPU, and is far from being the bottleneck: the GPUs are (about 40 jobs/s in the bench profile). If it ever mattered, the job and its outbox row could go in one statement (`WITH g AS (INSERT … RETURNING id) INSERT INTO outbox …`), which drops `BEGIN`, `COMMIT` and a round trip (five to two), and API instances scale horizontally since they share nothing but Postgres and Redis.
+
 ---
 
 ## 8. Testing
