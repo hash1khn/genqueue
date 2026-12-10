@@ -64,7 +64,7 @@ Prerequisites: Go 1.27+ and Docker. Migrations run through `cmd/migrate` (the go
 ```bash
 git clone https://github.com/hash1khn/genqueue && cd genqueue
 
-cp .env.example .env   # defaults point at the local stack
+cp .env.example .env   # optional: without a .env, make uses .env.example's local-stack defaults
 make up                # Postgres 16, Redis 7, RustFS (S3), Prometheus, Grafana, Jaeger; waits until healthy
 make migrate           # schema + two demo tenants (pro, free)
 make run               # api, relay and worker together; Ctrl-C stops all three
@@ -149,16 +149,20 @@ The worker tests scale timings down ~100× (300ms leases instead of 30s), so the
 
 ## Benchmarks
 
-<!-- TODO: fill from k6 runs. Record hardware, worker count, and mock latency profile. -->
+`make up && make migrate && make bench` reproduces these on a fresh clone: `make bench` starts its own api, relay and workers, runs each k6 scenario, waits for the system to drain, checks the invariants (`make verify`) and writes [docs/benchmarks.md](docs/benchmarks.md), which has the per-scenario detail.
 
 | Scenario | Load | Throughput | p95 queue wait | p95 end-to-end | Rejected (429) | Notes |
 |---|---|---|---|---|---|---|
-| Steady state | _TBD_ rps | | | | | |
-| Burst (backpressure) | _TBD_ rps for 30s | | | | | |
-| Provider 20% transient failures | | | | | | wasted GPU-s: |
-| Kill a worker mid-job | | | | | | recovery time: |
+| Steady state | 25 jobs/s for 60s | 24.6 jobs/s | 100 ms | 701 ms | 0 | |
+| Burst | 150 jobs/s for 30s, ~4× capacity | 37.8 jobs/s | 9.99 s | 10.46 s | 2963 | Excess turned away with `queue_full` instead of queueing without bound |
+| Priority | free 60 + pro 10 jobs/s for 60s | 34.9 jobs/s | 15.72 s | 16.22 s | 1677 | p95 wait: pro 321 ms, free 15.76 s |
+| Provider ~20% failures | 20 jobs/s for 60s | 17.7 jobs/s | 104 ms | 2.51 s | 0 | 12.6% of GPU time wasted on failed attempts; 60 of 1201 jobs failed for good |
+| Idempotency | 50 VUs on 200 keys for 20s | 29.0 jobs/s | 5.06 s | 5.74 s | 0 | 79,018 requests → exactly 200 jobs; the rest were replays (200) or conflicts (409) |
+| Kill a worker mid-job | 20 jobs/s; 1 of 2 workers SIGKILLed at 20s | 13.3 jobs/s | 3.17 s | 3.87 s | 0 | 3 jobs lost an attempt; all recovered, the last 1m10s after the kill |
 
-Hardware: _TBD_ · Workers: _TBD_ · Scripts: [`loadtest/`](loadtest/)
+Every scenario passed every invariant: all admitted jobs terminal, no open attempts, the outbox empty, GPU time adding up, in-flight counters matching Postgres.
+
+Hardware: Apple M1, 8 cores, 16 GB · Workers: one process running 16 jobs at once (16 mock "GPUs", 250–500 ms a job, ≈40 jobs/s capacity) · Postgres and Redis in Docker · Scripts: [`loadtest/`](loadtest/)
 
 ## Design decisions
 
@@ -175,7 +179,9 @@ Each decision is recorded as an ADR with the alternatives I rejected:
 
 Grafana dashboard (`deploy/grafana/`) shows queue depth per lane, queue-wait, end-to-end and run-time percentiles, API latency by route, admission rejections by reason, retry and DLQ rates, and GPU-seconds spent vs wasted per model. Every job is one trace in Jaeger, from the `POST` through the outbox and the queue to each attempt's provider call and upload; every response carries its `X-Trace-Id`, and every log line about a job its `trace_id`. Setting `PPROF_ADDR` (e.g. `localhost:6060`) serves CPU and heap profiles on a separate port.
 
-<!-- TODO: dashboard screenshot -->
+![Grafana dashboard during the benchmark run: jobs admitted and rejected, queue depth by lane, wait and end-to-end latency by lane, API latency, retries and DLQ, and GPU time useful vs wasted](docs/img/dashboard.png)
+
+The dashboard during `make bench`: the burst's `queue_full` spike and the lane depth capped at 400, the low lane's wait climbing while the high lane's stays low under the priority test, and the flaky test's retries and wasted GPU time.
 
 ## Tech
 
@@ -186,7 +192,7 @@ Go · chi · pgx · PostgreSQL · Redis Streams · S3 (RustFS locally, Cloudflar
 - [x] M1: API, idempotent submission, Postgres schema
 - [x] M2: Outbox relay, Redis Streams, worker pool, mock GPU provider, S3 outputs, crash recovery
 - [x] M3: Retries + DLQ, cancellation, priority lanes, admission control, graceful shutdown
-- [ ] M4: Metrics, tracing, SSE, k6 benchmarks, ADRs
+- [x] M4: Metrics, tracing, SSE, k6 benchmarks, ADRs
 - [ ] M5: MCP server, real provider adapter, signed webhooks, Kubernetes + queue-depth autoscaling
 
 ## License

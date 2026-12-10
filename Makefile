@@ -1,9 +1,13 @@
 COMPOSE        := docker compose -f deploy/docker-compose.yml
 
-# Load .env if present; otherwise fall back to the local stack's defaults.
--include .env
+# Load .env if present; otherwise .env.example, whose values point at the local
+# stack. So a fresh clone runs `make up && make migrate && make bench` with no setup.
+ifneq ($(wildcard .env),)
+include .env
+else
+include .env.example
+endif
 export
-DATABASE_URL ?= postgres://genqueue:genqueue@localhost:5432/genqueue?sslmode=disable
 
 # Integration tests get their own database and Redis DB, so they never touch dev data.
 TEST_DATABASE_URL ?= postgres://genqueue:genqueue@localhost:5432/genqueue_test?sslmode=disable
